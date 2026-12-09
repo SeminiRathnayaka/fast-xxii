@@ -1,0 +1,7 @@
+# Godot cache (regenerates locally)
+/.godot/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.tmp
