@@ -206,6 +206,7 @@ func _build_sound() -> void:
 	var player := AudioStreamPlayer.new()
 	player.stream = gen
 	player.volume_db = -10.0
+	player.bus = &"Engine"
 	add_child(player)
 	player.play()
 	_playback = player.get_stream_playback() as AudioStreamGeneratorPlayback

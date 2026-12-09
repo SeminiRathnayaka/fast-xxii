@@ -18,6 +18,10 @@ config/name="Realistic Racer"
 run/main_scene="res://main.tscn"
 config/features=PackedStringArray("4.7")
 
+[autoload]
+
+SettingsManager="*res://autoload/settings_manager.gd"
+
 [display]
 
 window/size/viewport_width=1280

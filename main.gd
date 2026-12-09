@@ -84,6 +84,7 @@ var countdown_label: Label
 var minimap: Control
 var menu_root: Control
 var color_root: Control
+var settings_root: Control
 var result_root: Control
 var victory_root: Control
 var result_label: Label
@@ -98,6 +99,13 @@ var color_buttons_p2: Array[Button] = []
 var p1_selected_label: Label
 var p2_selected_label: Label
 var p2_color_section: Control
+var graphics_preset_value: Label
+var master_value_label: Label
+var engine_value_label: Label
+var effects_value_label: Label
+var master_slider: HSlider
+var engine_slider: HSlider
+var effects_slider: HSlider
 
 # Audio
 var applause_player: AudioStreamPlayer
@@ -218,6 +226,7 @@ func _build_environment() -> void:
 	sun.shadow_enabled = true
 	sun.directional_shadow_max_distance = 220.0
 	add_child(sun)
+	_apply_graphics_settings()
 
 	# Big grass ground
 	_box(Vector3(1800, 1, 1800), Transform3D(Basis.IDENTITY, Vector3(20, -0.6, -110)),
@@ -936,6 +945,7 @@ func _build_ui() -> void:
 
 	_build_menu(layer)
 	_build_color_screen(layer)
+	_build_settings_screen(layer)
 	_build_results(layer)
 	_build_victory(layer)
 
@@ -1070,6 +1080,9 @@ func _build_menu(layer: CanvasLayer) -> void:
 	# Car color
 	var color_btn := _make_small_button("CAR COLOR", _show_color_select, Vector2(190, 44))
 	box.add_child(_make_row("CAR", color_btn))
+
+	var settings_btn := _make_small_button("SETTINGS", _show_settings, Vector2(190, 44))
+	box.add_child(_make_row("OPTIONS", settings_btn))
 
 	var start_btn := _make_button("START RACE", _start_race)
 	start_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -1273,6 +1286,229 @@ func _result_buttons() -> HBoxContainer:
 	return row
 
 
+func _build_settings_screen(layer: CanvasLayer) -> void:
+	settings_root = Control.new()
+	settings_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	settings_root.visible = false
+	layer.add_child(settings_root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.02, 0.04, 0.06, 0.9)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	settings_root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	settings_root.add_child(center)
+
+	var box := VBoxContainer.new()
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 14)
+	center.add_child(box)
+
+	var title := Label.new()
+	title.text = "SETTINGS"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 52)
+	title.add_theme_color_override("font_color", Color(1.0, 0.68, 0.2))
+	title.add_theme_color_override("font_outline_color", Color(0, 0, 0))
+	title.add_theme_constant_override("outline_size", 10)
+	box.add_child(title)
+
+	var subtitle := Label.new()
+	subtitle.text = "Changes are saved automatically"
+	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	subtitle.add_theme_font_size_override("font_size", 17)
+	subtitle.add_theme_color_override("font_color", Color(0.75, 0.82, 0.88))
+	box.add_child(subtitle)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(680, 0)
+	var panel_style := StyleBoxFlat.new()
+	panel_style.bg_color = Color(0.06, 0.08, 0.11, 0.92)
+	panel_style.border_color = Color(0.35, 0.42, 0.5, 0.8)
+	panel_style.border_width_left = 2
+	panel_style.border_width_right = 2
+	panel_style.border_width_top = 2
+	panel_style.border_width_bottom = 2
+	panel_style.corner_radius_top_left = 10
+	panel_style.corner_radius_top_right = 10
+	panel_style.corner_radius_bottom_left = 10
+	panel_style.corner_radius_bottom_right = 10
+	panel_style.content_margin_left = 24
+	panel_style.content_margin_right = 24
+	panel_style.content_margin_top = 18
+	panel_style.content_margin_bottom = 18
+	panel.add_theme_stylebox_override("panel", panel_style)
+	box.add_child(panel)
+
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", 16)
+	panel.add_child(rows)
+
+	# Graphics preset
+	var graphics_box := HBoxContainer.new()
+	graphics_box.add_theme_constant_override("separation", 10)
+	var prev_g := _make_small_button("<", _cycle_graphics_preset.bind(-1), Vector2(52, 44))
+	graphics_box.add_child(prev_g)
+	graphics_preset_value = Label.new()
+	graphics_preset_value.custom_minimum_size = Vector2(140, 0)
+	graphics_preset_value.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	graphics_preset_value.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	graphics_preset_value.add_theme_font_size_override("font_size", 27)
+	graphics_preset_value.add_theme_color_override("font_color", Color(1.0, 0.83, 0.25))
+	graphics_box.add_child(graphics_preset_value)
+	var next_g := _make_small_button(">", _cycle_graphics_preset.bind(1), Vector2(52, 44))
+	graphics_box.add_child(next_g)
+	rows.add_child(_make_settings_row("GRAPHICS", graphics_box, "Low = better FPS on integrated GPUs"))
+
+	# Audio sliders
+	master_slider = HSlider.new()
+	master_value_label = Label.new()
+	rows.add_child(_make_audio_row("MASTER", master_slider, master_value_label, _on_master_volume_changed))
+
+	engine_slider = HSlider.new()
+	engine_value_label = Label.new()
+	rows.add_child(_make_audio_row("ENGINE", engine_slider, engine_value_label, _on_engine_volume_changed))
+
+	effects_slider = HSlider.new()
+	effects_value_label = Label.new()
+	rows.add_child(_make_audio_row("EFFECTS", effects_slider, effects_value_label, _on_effects_volume_changed))
+
+	var note := Label.new()
+	note.text = "Master affects all sound. Engine and Effects control their own channels."
+	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	note.add_theme_font_size_override("font_size", 15)
+	note.add_theme_color_override("font_color", Color(0.68, 0.75, 0.82))
+	box.add_child(note)
+
+	var back := _make_button("BACK", _hide_settings)
+	back.custom_minimum_size = Vector2(240, 52)
+	back.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(back)
+
+	_sync_settings_ui()
+
+
+func _make_settings_row(label_text: String, control_node: Control, hint: String = "") -> VBoxContainer:
+	var wrap := VBoxContainer.new()
+	wrap.add_theme_constant_override("separation", 4)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 14)
+	var l := Label.new()
+	l.text = label_text
+	l.custom_minimum_size = Vector2(130, 0)
+	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	l.add_theme_font_size_override("font_size", 22)
+	l.add_theme_color_override("font_color", Color(0.82, 0.88, 0.94))
+	row.add_child(l)
+	row.add_child(control_node)
+	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wrap.add_child(row)
+	if hint != "":
+		var h := Label.new()
+		h.text = hint
+		h.add_theme_font_size_override("font_size", 14)
+		h.add_theme_color_override("font_color", Color(0.62, 0.7, 0.77))
+		h.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		wrap.add_child(h)
+	return wrap
+
+
+func _make_audio_row(label_text: String, slider: HSlider, value_label: Label, changed: Callable) -> VBoxContainer:
+	var box := HBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_theme_constant_override("separation", 12)
+	slider.min_value = 0.0
+	slider.max_value = 100.0
+	slider.step = 1.0
+	slider.custom_minimum_size = Vector2(360, 30)
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.value_changed.connect(changed)
+	box.add_child(slider)
+	value_label.custom_minimum_size = Vector2(62, 0)
+	value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	value_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	value_label.add_theme_font_size_override("font_size", 20)
+	value_label.add_theme_color_override("font_color", Color(1.0, 0.83, 0.25))
+	box.add_child(value_label)
+	return _make_settings_row(label_text, box)
+
+
+func _sync_settings_ui() -> void:
+	var sm := _settings_manager()
+	if sm == null:
+		if graphics_preset_value != null:
+			graphics_preset_value.text = "Medium"
+		_sync_volume_slider(master_slider, master_value_label, 0.8)
+		_sync_volume_slider(engine_slider, engine_value_label, 0.8)
+		_sync_volume_slider(effects_slider, effects_value_label, 0.8)
+		return
+	if graphics_preset_value != null:
+		var preset_name: String = str(sm.call("get_graphics_preset"))
+		graphics_preset_value.text = str(sm.call("get_graphics_preset_label", preset_name))
+	_sync_volume_slider(master_slider, master_value_label, float(sm.call("get_master_volume")))
+	_sync_volume_slider(engine_slider, engine_value_label, float(sm.call("get_engine_volume")))
+	_sync_volume_slider(effects_slider, effects_value_label, float(sm.call("get_effects_volume")))
+
+
+func _sync_volume_slider(slider: HSlider, value_label: Label, value: float) -> void:
+	if slider == null or value_label == null:
+		return
+	var pct := int(round(clampf(value, 0.0, 1.0) * 100.0))
+	slider.set_value_no_signal(pct)
+	value_label.text = "%d%%" % pct
+
+
+func _cycle_graphics_preset(dir: int) -> void:
+	var sm := _settings_manager()
+	if sm == null:
+		return
+	var presets: Array = sm.call("get_graphics_presets")
+	var current: String = str(sm.call("get_graphics_preset"))
+	var idx := presets.find(current)
+	if idx < 0:
+		idx = 1
+	idx = (idx + dir + presets.size()) % presets.size()
+	sm.call("set_graphics_preset", str(presets[idx]))
+	_apply_graphics_settings()
+	_sync_settings_ui()
+
+
+func _on_master_volume_changed(value: float) -> void:
+	var sm := _settings_manager()
+	if sm == null:
+		return
+	sm.call("set_master_volume", value / 100.0)
+	_sync_volume_slider(master_slider, master_value_label, float(sm.call("get_master_volume")))
+
+
+func _on_engine_volume_changed(value: float) -> void:
+	var sm := _settings_manager()
+	if sm == null:
+		return
+	sm.call("set_engine_volume", value / 100.0)
+	_sync_volume_slider(engine_slider, engine_value_label, float(sm.call("get_engine_volume")))
+
+
+func _on_effects_volume_changed(value: float) -> void:
+	var sm := _settings_manager()
+	if sm == null:
+		return
+	sm.call("set_effects_volume", value / 100.0)
+	_sync_volume_slider(effects_slider, effects_value_label, float(sm.call("get_effects_volume")))
+
+
+func _settings_manager() -> Node:
+	return get_node_or_null("/root/SettingsManager")
+
+
+func _apply_graphics_settings() -> void:
+	var sm := _settings_manager()
+	if sm != null and sm.has_method("apply_graphics_to_node"):
+		sm.call("apply_graphics_to_node", self)
+
+
 # ---------------------------------------------------------------
 # Menu actions
 # ---------------------------------------------------------------
@@ -1300,6 +1536,18 @@ func _show_color_select() -> void:
 func _hide_color_select() -> void:
 	color_root.visible = false
 	menu_root.visible = true
+
+
+func _show_settings() -> void:
+	menu_root.visible = false
+	settings_root.visible = true
+	_sync_settings_ui()
+
+
+func _hide_settings() -> void:
+	settings_root.visible = false
+	menu_root.visible = true
+	_sync_settings_ui()
 
 
 func _select_color(player: int, index: int) -> void:
@@ -1348,6 +1596,7 @@ func _update_menu_text() -> void:
 				+ "First past the finish line wins. Beat the pack!"
 	if p2_color_section != null:
 		p2_color_section.visible = two_player
+	_sync_settings_ui()
 
 
 # ---------------------------------------------------------------
@@ -1359,6 +1608,8 @@ func _show_menu() -> void:
 	_reset_race()
 	menu_root.visible = true
 	color_root.visible = false
+	if settings_root != null:
+		settings_root.visible = false
 	result_root.visible = false
 	victory_root.visible = false
 	hud.visible = false
@@ -1380,6 +1631,8 @@ func _start_race() -> void:
 	go_timer = 0.0
 	menu_root.visible = false
 	color_root.visible = false
+	if settings_root != null:
+		settings_root.visible = false
 	result_root.visible = false
 	victory_root.visible = false
 	hud.visible = true
@@ -1679,6 +1932,7 @@ func _build_applause() -> void:
 	applause_player = AudioStreamPlayer.new()
 	applause_player.stream = stream
 	applause_player.volume_db = -3.0
+	applause_player.bus = &"SFX"
 	add_child(applause_player)
 
 
