@@ -21,6 +21,7 @@ config/features=PackedStringArray("4.7")
 [autoload]
 
 SettingsManager="*res://autoload/settings_manager.gd"
+InputManager="*res://autoload/input_manager.gd"
 
 [display]
 

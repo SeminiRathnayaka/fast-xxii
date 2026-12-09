@@ -4,6 +4,7 @@ extends Node
 
 signal settings_changed
 signal graphics_preset_changed(preset: String)
+signal input_settings_changed
 
 const CONFIG_PATH := "user://settings.cfg"
 const CONFIG_VERSION := 1
@@ -25,6 +26,11 @@ const DEFAULTS := {
 		"master_volume": 0.8,
 		"engine_volume": 0.8,
 		"effects_volume": 0.8,
+	},
+	"input": {
+		"joypad_deadzone": 0.2,
+		"vibration_enabled": false,
+		"vibration_strength": 0.5,
 	},
 	"meta": {
 		"config_version": CONFIG_VERSION,
@@ -62,6 +68,9 @@ var graphics_preset: String = DEFAULTS["graphics"]["preset"]
 var master_volume: float = DEFAULTS["audio"]["master_volume"]
 var engine_volume: float = DEFAULTS["audio"]["engine_volume"]
 var effects_volume: float = DEFAULTS["audio"]["effects_volume"]
+var joypad_deadzone: float = DEFAULTS["input"]["joypad_deadzone"]
+var vibration_enabled: bool = DEFAULTS["input"]["vibration_enabled"]
+var vibration_strength: float = DEFAULTS["input"]["vibration_strength"]
 
 var _config := ConfigFile.new()
 
@@ -105,6 +114,18 @@ func get_effects_volume() -> float:
 	return effects_volume
 
 
+func get_joypad_deadzone() -> float:
+	return joypad_deadzone
+
+
+func is_vibration_enabled() -> bool:
+	return vibration_enabled
+
+
+func get_vibration_strength() -> float:
+	return vibration_strength
+
+
 func set_graphics_preset(value: String, save := true) -> void:
 	var normalized := _normalize_preset(value)
 	if graphics_preset == normalized:
@@ -143,6 +164,30 @@ func set_effects_volume(value: float, save := true) -> void:
 	settings_changed.emit()
 
 
+func set_joypad_deadzone(value: float, save := true) -> void:
+	joypad_deadzone = clampf(float(value), 0.05, 0.4)
+	if save:
+		save_settings()
+	input_settings_changed.emit()
+	settings_changed.emit()
+
+
+func set_vibration_enabled(value: bool, save := true) -> void:
+	vibration_enabled = bool(value)
+	if save:
+		save_settings()
+	input_settings_changed.emit()
+	settings_changed.emit()
+
+
+func set_vibration_strength(value: float, save := true) -> void:
+	vibration_strength = _clamp_volume(value)
+	if save:
+		save_settings()
+	input_settings_changed.emit()
+	settings_changed.emit()
+
+
 func load_settings() -> void:
 	var err := _config.load(CONFIG_PATH)
 	if err != OK:
@@ -158,6 +203,10 @@ func load_settings() -> void:
 	engine_volume = _read_volume("audio", "engine_volume", DEFAULTS["audio"]["engine_volume"])
 	effects_volume = _read_volume("audio", "effects_volume", DEFAULTS["audio"]["effects_volume"])
 
+	joypad_deadzone = _read_float("input", "joypad_deadzone", float(DEFAULTS["input"]["joypad_deadzone"]), 0.05, 0.4)
+	vibration_enabled = _read_bool("input", "vibration_enabled", bool(DEFAULTS["input"]["vibration_enabled"]))
+	vibration_strength = _read_volume("input", "vibration_strength", float(DEFAULTS["input"]["vibration_strength"]))
+
 
 func save_settings() -> void:
 	_config.set_value("meta", "config_version", CONFIG_VERSION)
@@ -165,6 +214,9 @@ func save_settings() -> void:
 	_config.set_value("audio", "master_volume", master_volume)
 	_config.set_value("audio", "engine_volume", engine_volume)
 	_config.set_value("audio", "effects_volume", effects_volume)
+	_config.set_value("input", "joypad_deadzone", joypad_deadzone)
+	_config.set_value("input", "vibration_enabled", vibration_enabled)
+	_config.set_value("input", "vibration_strength", vibration_strength)
 	_config.save(CONFIG_PATH)
 
 
@@ -225,6 +277,9 @@ func _reset_to_defaults() -> void:
 	master_volume = float(DEFAULTS["audio"]["master_volume"])
 	engine_volume = float(DEFAULTS["audio"]["engine_volume"])
 	effects_volume = float(DEFAULTS["audio"]["effects_volume"])
+	joypad_deadzone = float(DEFAULTS["input"]["joypad_deadzone"])
+	vibration_enabled = bool(DEFAULTS["input"]["vibration_enabled"])
+	vibration_strength = float(DEFAULTS["input"]["vibration_strength"])
 
 
 func _normalize_preset(value: String) -> String:
@@ -239,6 +294,20 @@ func _read_volume(section: String, key: String, fallback: float) -> float:
 	if typeof(raw) == TYPE_INT or typeof(raw) == TYPE_FLOAT:
 		return _clamp_volume(float(raw))
 	return _clamp_volume(fallback)
+
+
+func _read_float(section: String, key: String, fallback: float, min_value: float, max_value: float) -> float:
+	var raw = _config.get_value(section, key, fallback)
+	if typeof(raw) == TYPE_INT or typeof(raw) == TYPE_FLOAT:
+		return clampf(float(raw), min_value, max_value)
+	return clampf(fallback, min_value, max_value)
+
+
+func _read_bool(section: String, key: String, fallback: bool) -> bool:
+	var raw = _config.get_value(section, key, fallback)
+	if typeof(raw) == TYPE_BOOL:
+		return bool(raw)
+	return fallback
 
 
 func _clamp_volume(value: float) -> float:

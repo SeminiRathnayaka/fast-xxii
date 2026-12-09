@@ -106,6 +106,9 @@ var effects_value_label: Label
 var master_slider: HSlider
 var engine_slider: HSlider
 var effects_slider: HSlider
+var deadzone_slider: HSlider
+var deadzone_value_label: Label
+var vibration_check: CheckBox
 
 # Audio
 var applause_player: AudioStreamPlayer
@@ -113,6 +116,9 @@ var applause_player: AudioStreamPlayer
 
 func _ready() -> void:
 	_setup_input()
+	var im := _input_manager()
+	if im != null and im.has_signal("joypads_changed"):
+		im.joypads_changed.connect(_on_joypads_changed)
 	_sample_track()
 	_compute_curvature()
 	_build_environment()
@@ -133,39 +139,12 @@ func _ready() -> void:
 # Input
 # ---------------------------------------------------------------
 func _setup_input() -> void:
-	var map := {
-		# Single player (keyboard arrows also work)
-		"accelerate": [KEY_W, KEY_UP],
-		"brake": [KEY_S, KEY_DOWN],
-		"steer_left": [KEY_A, KEY_LEFT],
-		"steer_right": [KEY_D, KEY_RIGHT],
-		"handbrake": [KEY_SPACE],
-		"reset": [KEY_R],
-		"nitro": [KEY_SHIFT],
-		# Split screen player 1: WASD
-		"p1_accelerate": [KEY_W],
-		"p1_brake": [KEY_S],
-		"p1_steer_left": [KEY_A],
-		"p1_steer_right": [KEY_D],
-		"p1_handbrake": [KEY_SPACE],
-		"p1_reset": [KEY_R],
-		"p1_nitro": [KEY_SHIFT],
-		# Split screen player 2: arrows
-		"p2_accelerate": [KEY_UP],
-		"p2_brake": [KEY_DOWN],
-		"p2_steer_left": [KEY_LEFT],
-		"p2_steer_right": [KEY_RIGHT],
-		"p2_handbrake": [KEY_CTRL],
-		"p2_reset": [KEY_DELETE],
-		"p2_nitro": [KEY_ENTER],
-	}
-	for action in map:
-		if not InputMap.has_action(action):
-			InputMap.add_action(action)
-		for k in map[action]:
-			var e := InputEventKey.new()
-			e.physical_keycode = k as Key
-			InputMap.action_add_event(action, e)
+	# InputManager owns InputMap setup, keyboard mappings, and gamepad assignment.
+	var im := _input_manager()
+	if im == null:
+		push_error("InputManager autoload is missing; controls will not be set up.")
+		return
+	im.setup_input()
 
 
 # ---------------------------------------------------------------
@@ -755,6 +734,10 @@ func _finish_racer(racer: Dictionary) -> void:
 
 func _end_race() -> void:
 	state = State.FINISHED
+	var im := _input_manager()
+	if im != null:
+		im.set_race_active(false)
+		im.stop_all_vibration()
 	for r in racers:
 		r["car"].controls_locked = true
 	hud.visible = false
@@ -771,6 +754,8 @@ func _end_race() -> void:
 		_play_applause()
 	else:
 		_show_results()
+	if im != null and not winner.is_empty() and bool(winner.get("is_player", false)):
+		im.rumble(int(winner.get("player_index", 1)), 0.35, 0.25, 0.3)
 
 
 func _race_score(r: Dictionary) -> float:
@@ -1375,8 +1360,18 @@ func _build_settings_screen(layer: CanvasLayer) -> void:
 	effects_value_label = Label.new()
 	rows.add_child(_make_audio_row("EFFECTS", effects_slider, effects_value_label, _on_effects_volume_changed))
 
+	# Controller
+	deadzone_slider = HSlider.new()
+	deadzone_value_label = Label.new()
+	rows.add_child(_make_slider_row("DEADZONE", deadzone_slider, deadzone_value_label, _on_deadzone_changed, 5.0, 40.0))
+	vibration_check = CheckBox.new()
+	vibration_check.text = "ENABLED"
+	vibration_check.add_theme_font_size_override("font_size", 18)
+	vibration_check.toggled.connect(_on_vibration_toggled)
+	rows.add_child(_make_settings_row("VIBRATION", vibration_check, "Short feedback on reset and race finish"))
+
 	var note := Label.new()
-	note.text = "Master affects all sound. Engine and Effects control their own channels."
+	note.text = "Master affects all sound. Engine and Effects control their own channels.\nController settings apply to connected gamepads."
 	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	note.add_theme_font_size_override("font_size", 15)
 	note.add_theme_color_override("font_color", Color(0.68, 0.75, 0.82))
@@ -1435,14 +1430,36 @@ func _make_audio_row(label_text: String, slider: HSlider, value_label: Label, ch
 	return _make_settings_row(label_text, box)
 
 
+func _make_slider_row(label_text: String, slider: HSlider, value_label: Label, changed: Callable, min_value: float, max_value: float) -> VBoxContainer:
+	var box := HBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_theme_constant_override("separation", 12)
+	slider.min_value = min_value
+	slider.max_value = max_value
+	slider.step = 1.0
+	slider.custom_minimum_size = Vector2(360, 30)
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.value_changed.connect(changed)
+	box.add_child(slider)
+	value_label.custom_minimum_size = Vector2(62, 0)
+	value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	value_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	value_label.add_theme_font_size_override("font_size", 20)
+	value_label.add_theme_color_override("font_color", Color(1.0, 0.83, 0.25))
+	box.add_child(value_label)
+	return _make_settings_row(label_text, box)
+
+
 func _sync_settings_ui() -> void:
 	var sm := _settings_manager()
+	var im := _input_manager()
 	if sm == null:
 		if graphics_preset_value != null:
 			graphics_preset_value.text = "Medium"
 		_sync_volume_slider(master_slider, master_value_label, 0.8)
 		_sync_volume_slider(engine_slider, engine_value_label, 0.8)
 		_sync_volume_slider(effects_slider, effects_value_label, 0.8)
+		_sync_controller_settings_ui(im, null)
 		return
 	if graphics_preset_value != null:
 		var preset_name: String = str(sm.call("get_graphics_preset"))
@@ -1450,6 +1467,29 @@ func _sync_settings_ui() -> void:
 	_sync_volume_slider(master_slider, master_value_label, float(sm.call("get_master_volume")))
 	_sync_volume_slider(engine_slider, engine_value_label, float(sm.call("get_engine_volume")))
 	_sync_volume_slider(effects_slider, effects_value_label, float(sm.call("get_effects_volume")))
+	_sync_controller_settings_ui(im, sm)
+
+
+func _sync_controller_settings_ui(im: Node, sm: Node) -> void:
+	var deadzone := 0.2
+	var vibration := false
+	if im != null:
+		deadzone = float(im.call("get_deadzone"))
+		vibration = bool(im.call("is_vibration_enabled"))
+	elif sm != null and sm.has_method("get_joypad_deadzone"):
+		deadzone = float(sm.call("get_joypad_deadzone"))
+		vibration = bool(sm.call("is_vibration_enabled"))
+	_sync_deadzone_ui(deadzone)
+	if vibration_check != null:
+		vibration_check.set_pressed_no_signal(vibration)
+
+
+func _sync_deadzone_ui(value: float) -> void:
+	if deadzone_slider == null or deadzone_value_label == null:
+		return
+	var pct := int(round(clampf(value, 0.0, 1.0) * 100.0))
+	deadzone_slider.set_value_no_signal(clampf(float(pct), deadzone_slider.min_value, deadzone_slider.max_value))
+	deadzone_value_label.text = "%d%%" % pct
 
 
 func _sync_volume_slider(slider: HSlider, value_label: Label, value: float) -> void:
@@ -1499,8 +1539,39 @@ func _on_effects_volume_changed(value: float) -> void:
 	_sync_volume_slider(effects_slider, effects_value_label, float(sm.call("get_effects_volume")))
 
 
+func _on_deadzone_changed(value: float) -> void:
+	var im := _input_manager()
+	if im != null:
+		im.call("set_deadzone", value / 100.0)
+		_sync_deadzone_ui(float(im.call("get_deadzone")))
+		return
+	var sm := _settings_manager()
+	if sm != null and sm.has_method("set_joypad_deadzone"):
+		sm.call("set_joypad_deadzone", value / 100.0)
+		_sync_deadzone_ui(value / 100.0)
+
+
+func _on_vibration_toggled(pressed: bool) -> void:
+	var im := _input_manager()
+	if im != null:
+		im.call("set_vibration_enabled", pressed)
+		return
+	var sm := _settings_manager()
+	if sm != null and sm.has_method("set_vibration_enabled"):
+		sm.call("set_vibration_enabled", pressed)
+
+
+func _on_joypads_changed() -> void:
+	if state == State.MENU and menu_subtitle != null:
+		_update_menu_text()
+
+
 func _settings_manager() -> Node:
 	return get_node_or_null("/root/SettingsManager")
+
+
+func _input_manager() -> Node:
+	return get_node_or_null("/root/InputManager")
 
 
 func _apply_graphics_settings() -> void:
@@ -1586,14 +1657,19 @@ func _update_menu_text() -> void:
 		selected_laps, RACER_COUNT, "2 Players" if two_player else "1 Player"]
 	laps_label.text = str(selected_laps)
 	players_btn.text = "2 PLAYERS" if two_player else "1 PLAYER"
+	var device_line := ""
+	var im := _input_manager()
+	if im != null:
+		device_line = "\nINPUT  " + str(im.get_assignment_summary(two_player))
 	if two_player:
 		controls_label.text = "P1: WASD drive • SPACE handbrake • SHIFT nitro • R reset\n" \
 				+ "P2: ARROWS drive • CTRL handbrake • ENTER nitro • DELETE reset\n" \
-				+ "Nitro refills over time • First past the finish wins • ESC menu"
+				+ "Gamepad: left stick steer • RT/LT throttle/brake • A/B/Y • Start\n" \
+				+ "Nitro refills over time • First past the finish wins • ESC menu" + device_line
 	else:
 		controls_label.text = "W/↑ throttle • S/↓ brake/reverse • A/D or ←/→ steer\n" \
 				+ "SPACE handbrake • SHIFT nitro • R reset • ESC menu\n" \
-				+ "First past the finish line wins. Beat the pack!"
+				+ "Gamepad: left stick steer • RT/LT throttle/brake • A handbrake • B nitro" + device_line
 	if p2_color_section != null:
 		p2_color_section.visible = two_player
 	_sync_settings_ui()
@@ -1604,6 +1680,10 @@ func _update_menu_text() -> void:
 # ---------------------------------------------------------------
 func _show_menu() -> void:
 	state = State.MENU
+	var im := _input_manager()
+	if im != null:
+		im.set_race_active(false)
+		im.stop_all_vibration()
 	_configure_field()
 	_reset_race()
 	menu_root.visible = true
@@ -1627,6 +1707,10 @@ func _start_race() -> void:
 	_reset_race()
 	race_laps = selected_laps
 	state = State.RACING
+	var im := _input_manager()
+	if im != null:
+		im.set_race_active(true)
+		im.stop_all_vibration()
 	countdown = 3.0
 	go_timer = 0.0
 	menu_root.visible = false
@@ -1823,6 +1907,14 @@ func _physics_process(delta: float) -> void:
 
 
 func _handle_resets() -> void:
+	var im := _input_manager()
+	if im != null:
+		var p1_prefix := "p1_" if two_player else ""
+		if im.is_reset_just_pressed(p1_prefix):
+			_respawn_player(player_racer)
+		if two_player and im.is_reset_just_pressed("p2_"):
+			_respawn_player(player2_racer)
+		return
 	var reset_action := "p1_reset" if two_player else "reset"
 	if Input.is_action_just_pressed(reset_action):
 		_respawn_player(player_racer)
@@ -1838,6 +1930,9 @@ func _respawn_player(racer: Dictionary) -> void:
 	racer["half"] = false
 	if int(racer["lap"]) > 0:
 		racer["lap_start"] = race_time
+	var im := _input_manager()
+	if im != null:
+		im.rumble(int(racer.get("player_index", 1)), 0.25, 0.15, 0.12)
 
 
 func _update_race_progress() -> void:

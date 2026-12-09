@@ -82,6 +82,20 @@ func _act(action: String) -> String:
 	return action_prefix + action
 
 
+func _read_drive_input() -> Dictionary:
+	var im := get_node_or_null("/root/InputManager")
+	if im != null and im.has_method("get_drive_input"):
+		return im.call("get_drive_input", action_prefix)
+	# Fallback for standalone use: read the actions directly.
+	return {
+		"throttle": Input.get_action_strength(_act("accelerate")),
+		"brake": Input.get_action_strength(_act("brake")),
+		"steer": Input.get_axis(_act("steer_right"), _act("steer_left")),
+		"handbrake": Input.is_action_pressed(_act("handbrake")),
+		"nitro": Input.is_action_pressed(_act("nitro")),
+	}
+
+
 # ---------------------------------------------------------------
 # Physics
 # ---------------------------------------------------------------
@@ -93,6 +107,7 @@ func _physics_process(delta: float) -> void:
 	var brake_in := 0.0
 	var hand := false
 	var target := 0.0
+	var drive := {}
 
 	if controls_locked:
 		# Menu / countdown: hold the car on the brakes.
@@ -112,10 +127,12 @@ func _physics_process(delta: float) -> void:
 			throttle *= 0.25
 			brake_in = maxf(brake_in, 0.5)
 	else:
-		throttle = Input.get_action_strength(_act("accelerate"))
-		brake_in = Input.get_action_strength(_act("brake"))
-		hand = Input.is_action_pressed(_act("handbrake"))
-		target = Input.get_axis(_act("steer_right"), _act("steer_left"))
+		# InputManager merges the assigned keyboard actions and gamepad axes.
+		drive = _read_drive_input()
+		throttle = float(drive["throttle"])
+		brake_in = float(drive["brake"])
+		hand = bool(drive["handbrake"])
+		target = float(drive["steer"])
 	_throttle = throttle
 
 	# --- Steering: fast response at low speed, small angle at high speed
@@ -172,7 +189,7 @@ func _physics_process(delta: float) -> void:
 	# --- Nitro boost
 	var nitro_pressed := false
 	if not ai_mode and not controls_locked:
-		nitro_pressed = Input.is_action_pressed(_act("nitro"))
+		nitro_pressed = bool(drive.get("nitro", false))
 	nitro_boosting = nitro_pressed and nitro_amount > 0.01 and forward_speed > 1.0
 	if nitro_boosting:
 		apply_central_force(-global_transform.basis.z * NITRO_FORCE)
