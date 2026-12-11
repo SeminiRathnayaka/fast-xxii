@@ -3,6 +3,7 @@ extends Node
 # Keyboard mappings mirror the previous main.gd setup; gamepads are optional and safe.
 
 signal joypads_changed
+signal pause_pressed
 
 const DEVICE_KEYBOARD := -1
 const DEVICE_NONE := -2
@@ -66,6 +67,9 @@ var _saving_settings := false
 
 
 func _ready() -> void:
+	# Keep listening for pause while the SceneTree is paused so ESC / Start can
+	# resume the race. Driving input still only reaches cars while unpaused.
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	_ensure_actions()
 	_apply_keyboard_defaults()
 	_sync_from_settings()
@@ -215,6 +219,14 @@ func stop_all_vibration() -> void:
 		Input.stop_joy_vibration(device)
 
 
+func _unhandled_input(event: InputEvent) -> void:
+	# Single place that turns ESC / gamepad Start into a pause request. main.gd
+	# decides what that means for the current state (pause, resume, or menu).
+	if event.is_action_pressed("pause") and not event.is_echo():
+		pause_pressed.emit()
+		get_viewport().set_input_as_handled()
+
+
 # ---------------------------------------------------------------
 # Internal
 # ---------------------------------------------------------------
@@ -222,7 +234,7 @@ func _ensure_actions() -> void:
 	for action in DRIVE_ACTIONS:
 		if not InputMap.has_action(action):
 			InputMap.add_action(action)
-	# Pause mapping is prepared for Phase 1.3; no pause behavior uses it yet.
+	# ESC / gamepad Start: main.gd decides whether this pauses or resumes.
 	if not InputMap.has_action("pause"):
 		InputMap.add_action("pause")
 
@@ -354,7 +366,7 @@ func _rebuild_joypad_events() -> void:
 	_add_pad_for_action_set("p1_", p1_device)
 	_add_pad_for_action_set("p2_", p2_device)
 
-	# Pause mapping for future use.
+	# Every connected pad can pause/resume, regardless of player assignment.
 	for device in Input.get_connected_joypads():
 		_add_joy_button("pause", device, JOY_BUTTON_START)
 

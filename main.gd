@@ -57,13 +57,19 @@ var split_layer: CanvasLayer
 var split_root: Control
 
 # Race state
-enum State { MENU, RACING, FINISHED }
+enum State { MENU, RACING, PAUSED, FINISHED }
 var state: State = State.MENU
 var race_started := false
 var race_time := 0.0
 var countdown := 3.0
 var go_timer := 0.0
 var menu_clock := 0.0
+
+# Wrong-way detection (human cars only).
+const WRONG_WAY_MIN_SPEED := 5.0        # m/s (~18 km/h)
+const WRONG_WAY_DOT := -0.45           # velocity vs track direction
+const WRONG_WAY_TRIGGER := 1.1         # seconds of sustained wrong travel
+const WRONG_WAY_TRACK_WIDTH := 1.35    # allow a little run-off before warning
 
 # Settings
 var two_player := false
@@ -81,10 +87,16 @@ var player2_racer: Dictionary = {}
 var hud: Label
 var hud2: Label
 var countdown_label: Label
+var wrong_way_p1: Label
+var wrong_way_p2: Label
 var minimap: Control
 var menu_root: Control
 var color_root: Control
 var settings_root: Control
+var pause_root: Control
+var pause_resume_btn: Button
+var exit_confirm_root: Control
+var exit_no_btn: Button
 var result_root: Control
 var victory_root: Control
 var result_label: Label
@@ -119,6 +131,8 @@ func _ready() -> void:
 	var im := _input_manager()
 	if im != null and im.has_signal("joypads_changed"):
 		im.joypads_changed.connect(_on_joypads_changed)
+	if im != null and im.has_signal("pause_pressed"):
+		im.pause_pressed.connect(_on_pause_pressed)
 	_sample_track()
 	_compute_curvature()
 	_build_environment()
@@ -528,6 +542,8 @@ func _build_cars() -> void:
 			"idx": 0,
 			"last_idx": 0,
 			"stall": 0.0,
+			"wrong_time": 0.0,
+			"wrong_active": false,
 		}
 		racers.append(racer)
 		racer_by_body[car] = racer
@@ -743,6 +759,7 @@ func _end_race() -> void:
 	hud.visible = false
 	hud2.visible = false
 	countdown_label.visible = false
+	_clear_wrong_way_ui()
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	var winner: Dictionary = {}
 	for r in [player_racer, player2_racer]:
@@ -928,11 +945,51 @@ func _build_ui() -> void:
 	countdown_label.visible = false
 	layer.add_child(countdown_label)
 
+	wrong_way_p1 = _make_wrong_way_label()
+	layer.add_child(wrong_way_p1)
+	wrong_way_p2 = _make_wrong_way_label()
+	wrong_way_p2.visible = false
+	layer.add_child(wrong_way_p2)
+
 	_build_menu(layer)
 	_build_color_screen(layer)
 	_build_settings_screen(layer)
 	_build_results(layer)
 	_build_victory(layer)
+	_build_pause_menu(layer)
+
+
+func _make_wrong_way_label() -> Label:
+	var label := Label.new()
+	label.text = "WRONG WAY!"
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.add_theme_font_size_override("font_size", 54)
+	label.add_theme_color_override("font_color", Color(1.0, 0.12, 0.08))
+	label.add_theme_color_override("font_outline_color", Color(0.12, 0.0, 0.0))
+	label.add_theme_constant_override("outline_size", 12)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.visible = false
+	return label
+
+
+func _layout_wrong_way_labels() -> void:
+	if wrong_way_p1 == null:
+		return
+	_place_wrong_way_label(wrong_way_p1, 0.0, 0.5 if two_player else 1.0)
+	if wrong_way_p2 != null:
+		_place_wrong_way_label(wrong_way_p2, 0.5, 1.0)
+
+
+func _place_wrong_way_label(label: Label, left: float, right: float) -> void:
+	label.anchor_left = left
+	label.anchor_right = right
+	label.anchor_top = 0.0
+	label.anchor_bottom = 0.0
+	label.offset_left = 0.0
+	label.offset_right = 0.0
+	label.offset_top = 172.0
+	label.offset_bottom = 258.0
 
 
 func _make_button(text: String, cb: Callable) -> Button:
@@ -1258,6 +1315,167 @@ func _build_victory(layer: CanvasLayer) -> void:
 	box.add_child(_result_buttons())
 
 
+func _build_pause_menu(layer: CanvasLayer) -> void:
+	pause_root = Control.new()
+	pause_root.name = "PauseMenu"
+	pause_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	pause_root.visible = false
+	pause_root.process_mode = Node.PROCESS_MODE_WHEN_PAUSED
+	pause_root.z_index = 20
+	layer.add_child(pause_root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.01, 0.02, 0.04, 0.66)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	pause_root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	pause_root.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(560, 0)
+	var panel_style := StyleBoxFlat.new()
+	panel_style.bg_color = Color(0.06, 0.08, 0.11, 0.96)
+	panel_style.border_color = Color(0.95, 0.62, 0.2, 0.85)
+	panel_style.border_width_left = 2
+	panel_style.border_width_right = 2
+	panel_style.border_width_top = 2
+	panel_style.border_width_bottom = 2
+	panel_style.corner_radius_top_left = 12
+	panel_style.corner_radius_top_right = 12
+	panel_style.corner_radius_bottom_left = 12
+	panel_style.corner_radius_bottom_right = 12
+	panel_style.content_margin_left = 34
+	panel_style.content_margin_right = 34
+	panel_style.content_margin_top = 28
+	panel_style.content_margin_bottom = 28
+	panel.add_theme_stylebox_override("panel", panel_style)
+	center.add_child(panel)
+
+	var box := VBoxContainer.new()
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 14)
+	panel.add_child(box)
+
+	var title := Label.new()
+	title.text = "PAUSED"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 64)
+	title.add_theme_color_override("font_color", Color(1.0, 0.72, 0.2))
+	title.add_theme_color_override("font_outline_color", Color(0, 0, 0))
+	title.add_theme_constant_override("outline_size", 10)
+	box.add_child(title)
+
+	var subtitle := Label.new()
+	subtitle.text = "Race on hold. Take a breath, then get back out there."
+	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	subtitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	subtitle.custom_minimum_size = Vector2(440, 0)
+	subtitle.add_theme_font_size_override("font_size", 18)
+	subtitle.add_theme_color_override("font_color", Color(0.78, 0.85, 0.92))
+	box.add_child(subtitle)
+
+	pause_resume_btn = _make_button("RESUME", _resume_race)
+	pause_resume_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(pause_resume_btn)
+
+	var restart := _make_button("RESTART RACE", _restart_race)
+	restart.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(restart)
+
+	var settings := _make_button("SETTINGS", _show_settings_from_pause)
+	settings.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(settings)
+
+	var menu_btn := _make_button("MAIN MENU", _show_menu)
+	menu_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(menu_btn)
+
+	var exit_btn := _make_button("EXIT GAME", _show_exit_confirm)
+	exit_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(exit_btn)
+
+	_build_exit_confirm(layer)
+
+
+func _build_exit_confirm(layer: CanvasLayer) -> void:
+	exit_confirm_root = Control.new()
+	exit_confirm_root.name = "ExitConfirm"
+	exit_confirm_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	exit_confirm_root.visible = false
+	exit_confirm_root.process_mode = Node.PROCESS_MODE_WHEN_PAUSED
+	exit_confirm_root.z_index = 40
+	layer.add_child(exit_confirm_root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.01, 0.02, 0.04, 0.72)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	exit_confirm_root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	exit_confirm_root.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(560, 0)
+	var panel_style := StyleBoxFlat.new()
+	panel_style.bg_color = Color(0.06, 0.08, 0.11, 0.97)
+	panel_style.border_color = Color(0.95, 0.62, 0.2, 0.85)
+	panel_style.border_width_left = 2
+	panel_style.border_width_right = 2
+	panel_style.border_width_top = 2
+	panel_style.border_width_bottom = 2
+	panel_style.corner_radius_top_left = 12
+	panel_style.corner_radius_top_right = 12
+	panel_style.corner_radius_bottom_left = 12
+	panel_style.corner_radius_bottom_right = 12
+	panel_style.content_margin_left = 34
+	panel_style.content_margin_right = 34
+	panel_style.content_margin_top = 28
+	panel_style.content_margin_bottom = 28
+	panel.add_theme_stylebox_override("panel", panel_style)
+	center.add_child(panel)
+
+	var box := VBoxContainer.new()
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 16)
+	panel.add_child(box)
+
+	var title := Label.new()
+	title.text = "EXIT GAME?"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 56)
+	title.add_theme_color_override("font_color", Color(1.0, 0.72, 0.2))
+	title.add_theme_color_override("font_outline_color", Color(0, 0, 0))
+	title.add_theme_constant_override("outline_size", 10)
+	box.add_child(title)
+
+	var msg := Label.new()
+	msg.text = "Are you sure you want to close Realistic Racer?"
+	msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	msg.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	msg.custom_minimum_size = Vector2(440, 0)
+	msg.add_theme_font_size_override("font_size", 20)
+	msg.add_theme_color_override("font_color", Color(0.86, 0.9, 0.94))
+	box.add_child(msg)
+
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 22)
+	box.add_child(row)
+
+	exit_no_btn = _make_button("NO", _cancel_exit_confirm)
+	exit_no_btn.custom_minimum_size = Vector2(180, 58)
+	row.add_child(exit_no_btn)
+
+	var yes_btn := _make_button("YES", _confirm_exit_game)
+	yes_btn.custom_minimum_size = Vector2(180, 58)
+	row.add_child(yes_btn)
+
+
 func _result_buttons() -> HBoxContainer:
 	var row := HBoxContainer.new()
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1265,9 +1483,9 @@ func _result_buttons() -> HBoxContainer:
 	var again := _make_button("RACE AGAIN", _start_race)
 	again.custom_minimum_size = Vector2(240, 58)
 	row.add_child(again)
-	var menu_btn := _make_button("MAIN MENU", _show_menu)
-	menu_btn.custom_minimum_size = Vector2(240, 58)
-	row.add_child(menu_btn)
+	var menu_button := _make_button("MAIN MENU", _show_menu)
+	menu_button.custom_minimum_size = Vector2(240, 58)
+	row.add_child(menu_button)
 	return row
 
 
@@ -1275,6 +1493,9 @@ func _build_settings_screen(layer: CanvasLayer) -> void:
 	settings_root = Control.new()
 	settings_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	settings_root.visible = false
+	# Must stay interactive when opened from the pause menu (SceneTree paused).
+	settings_root.process_mode = Node.PROCESS_MODE_ALWAYS
+	settings_root.z_index = 30
 	layer.add_child(settings_root)
 
 	var dim := ColorRect.new()
@@ -1615,10 +1836,138 @@ func _show_settings() -> void:
 	_sync_settings_ui()
 
 
+func _show_settings_from_pause() -> void:
+	if state != State.PAUSED:
+		return
+	pause_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
+	settings_root.visible = true
+	_sync_settings_ui()
+
+
 func _hide_settings() -> void:
 	settings_root.visible = false
-	menu_root.visible = true
+	if get_tree().paused and state == State.PAUSED:
+		# Settings opened from the pause menu: return to the pause overlay.
+		pause_root.visible = true
+		_focus_pause_button()
+	else:
+		menu_root.visible = true
 	_sync_settings_ui()
+
+
+# ---------------------------------------------------------------
+# Pause / restart transitions
+# ---------------------------------------------------------------
+func _on_pause_pressed() -> void:
+	# InputManager turns ESC and gamepad Start into this single request.
+	match state:
+		State.RACING:
+			_pause_race()
+		State.PAUSED:
+			if exit_confirm_root != null and exit_confirm_root.visible:
+				_cancel_exit_confirm()
+			elif settings_root != null and settings_root.visible:
+				_hide_settings()
+			elif pause_root != null and pause_root.visible:
+				_resume_race()
+			else:
+				_open_pause_overlay()
+		State.FINISHED:
+			# Results/victory keep the old ESC-to-menu behaviour, never pause.
+			_show_menu()
+		_:
+			pass
+
+
+func _pause_race() -> void:
+	if state != State.RACING:
+		return
+	state = State.PAUSED
+	# Freezes physics, timers, car scripts and effects in one step. Only nodes
+	# with an explicit process_mode (pause/settings UI) keep running.
+	get_tree().paused = true
+	var im := _input_manager()
+	if im != null:
+		im.stop_all_vibration()
+	if settings_root != null:
+		settings_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
+	pause_root.visible = true
+	# The race hides the cursor; reveal it so the overlay is mouse-friendly.
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_focus_pause_button()
+
+
+func _open_pause_overlay() -> void:
+	if state != State.PAUSED:
+		return
+	pause_root.visible = true
+	_focus_pause_button()
+
+
+func _focus_pause_button() -> void:
+	if pause_root != null and pause_root.visible and pause_resume_btn != null:
+		pause_resume_btn.grab_focus()
+
+
+func _show_exit_confirm() -> void:
+	if state != State.PAUSED or not get_tree().paused or exit_confirm_root == null:
+		return
+	pause_root.visible = false
+	settings_root.visible = false
+	exit_confirm_root.visible = true
+	# Focus NO by default so a stray Start/Enter keeps the player in the game.
+	_focus_exit_confirm()
+
+
+func _focus_exit_confirm() -> void:
+	if exit_confirm_root != null and exit_confirm_root.visible and exit_no_btn != null:
+		exit_no_btn.grab_focus()
+
+
+func _cancel_exit_confirm() -> void:
+	if exit_confirm_root == null or not exit_confirm_root.visible:
+		return
+	exit_confirm_root.visible = false
+	if state == State.PAUSED:
+		pause_root.visible = true
+		_focus_pause_button()
+
+
+func _confirm_exit_game() -> void:
+	# Quitting tears the tree down, but stop feedback first so nothing lingers.
+	var im := _input_manager()
+	if im != null:
+		im.stop_all_vibration()
+	if applause_player != null:
+		applause_player.stop()
+	exit_confirm_root.visible = false
+	get_tree().quit()
+
+
+func _resume_race() -> void:
+	if state != State.PAUSED:
+		return
+	pause_root.visible = false
+	settings_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
+	state = State.RACING
+	# Unpausing continues the same race: no positions, timers or laps reset.
+	get_tree().paused = false
+	Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
+
+
+func _restart_race() -> void:
+	pause_root.visible = false
+	settings_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
+	get_tree().paused = false
+	_start_race()
 
 
 func _select_color(player: int, index: int) -> void:
@@ -1665,11 +2014,11 @@ func _update_menu_text() -> void:
 		controls_label.text = "P1: WASD drive • SPACE handbrake • SHIFT nitro • R reset\n" \
 				+ "P2: ARROWS drive • CTRL handbrake • ENTER nitro • DELETE reset\n" \
 				+ "Gamepad: left stick steer • RT/LT throttle/brake • A/B/Y • Start\n" \
-				+ "Nitro refills over time • First past the finish wins • ESC menu" + device_line
+				+ "Nitro refills over time • First past the finish wins • ESC pause • Start pause" + device_line
 	else:
 		controls_label.text = "W/↑ throttle • S/↓ brake/reverse • A/D or ←/→ steer\n" \
-				+ "SPACE handbrake • SHIFT nitro • R reset • ESC menu\n" \
-				+ "Gamepad: left stick steer • RT/LT throttle/brake • A handbrake • B nitro" + device_line
+				+ "SPACE handbrake • SHIFT nitro • R reset • ESC pause\n" \
+				+ "Gamepad: left stick steer • RT/LT throttle/brake • A handbrake • B nitro • Start pause" + device_line
 	if p2_color_section != null:
 		p2_color_section.visible = two_player
 	_sync_settings_ui()
@@ -1679,6 +2028,7 @@ func _update_menu_text() -> void:
 # Screens
 # ---------------------------------------------------------------
 func _show_menu() -> void:
+	get_tree().paused = false
 	state = State.MENU
 	var im := _input_manager()
 	if im != null:
@@ -1690,11 +2040,16 @@ func _show_menu() -> void:
 	color_root.visible = false
 	if settings_root != null:
 		settings_root.visible = false
+	if pause_root != null:
+		pause_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
 	result_root.visible = false
 	victory_root.visible = false
 	hud.visible = false
 	hud2.visible = false
 	countdown_label.visible = false
+	_clear_wrong_way_ui()
 	_set_split(false)
 	_snap_camera(cam, player_racer["car"])
 	if applause_player != null:
@@ -1703,6 +2058,7 @@ func _show_menu() -> void:
 
 
 func _start_race() -> void:
+	get_tree().paused = false
 	_configure_field()
 	_reset_race()
 	race_laps = selected_laps
@@ -1717,12 +2073,18 @@ func _start_race() -> void:
 	color_root.visible = false
 	if settings_root != null:
 		settings_root.visible = false
+	if pause_root != null:
+		pause_root.visible = false
+	if exit_confirm_root != null:
+		exit_confirm_root.visible = false
 	result_root.visible = false
 	victory_root.visible = false
 	hud.visible = true
 	hud2.visible = two_player
 	countdown_label.visible = true
 	countdown_label.text = "3"
+	_clear_wrong_way_ui()
+	_layout_wrong_way_labels()
 	_set_split(two_player)
 	_snap_camera(cam, player_racer["car"])
 	if two_player:
@@ -1756,6 +2118,9 @@ func _reset_race() -> void:
 		r["idx"] = _nearest_track_index(car.global_position)
 		r["last_idx"] = r["idx"]
 		r["stall"] = 0.0
+		r["wrong_time"] = 0.0
+		r["wrong_active"] = false
+	_clear_wrong_way_ui()
 
 
 func _show_results() -> void:
@@ -1863,6 +2228,7 @@ func _process(delta: float) -> void:
 		_update_hud_label(hud, player_racer)
 		if two_player:
 			_update_hud_label(hud2, player2_racer)
+		_update_wrong_way_hud()
 
 		if not race_started:
 			countdown_label.visible = true
@@ -1897,11 +2263,7 @@ func _physics_process(delta: float) -> void:
 			go_timer = maxf(go_timer - delta, 0.0)
 			_update_race_progress()
 			_handle_resets()
-			if Input.is_action_just_pressed("ui_cancel"):
-				_show_menu()
-	elif state == State.FINISHED:
-		if Input.is_action_just_pressed("ui_cancel"):
-			_show_menu()
+			_update_wrong_way(delta)
 
 	_update_cameras(delta)
 
@@ -1939,6 +2301,75 @@ func _update_race_progress() -> void:
 	for r in racers:
 		var car = r["car"]
 		r["idx"] = _nearest_track_index(car.global_position)
+
+
+# ---------------------------------------------------------------
+# Wrong-way detection (human cars only; AI logic untouched)
+# ---------------------------------------------------------------
+func _update_wrong_way(delta: float) -> void:
+	if not race_started:
+		return
+	_update_wrong_way_for(player_racer, delta)
+	if two_player:
+		_update_wrong_way_for(player2_racer, delta)
+
+
+func _update_wrong_way_for(racer: Dictionary, delta: float) -> void:
+	if racer.is_empty():
+		return
+	var car = racer["car"]
+	var vel: Vector3 = car.linear_velocity
+	vel.y = 0.0
+	var speed := vel.length()
+	var idx: int = _nearest_track_index(car.global_position)
+	var off_track: float = car.global_position.distance_to(track[idx])
+
+	var wrong_now := false
+	# TRACK_WIDTH is the full road width, so compare against the half-width plus
+	# a small run-off allowance. Way off in the grass is never a "wrong way".
+	if speed >= WRONG_WAY_MIN_SPEED and off_track <= TRACK_WIDTH * 0.5 * WRONG_WAY_TRACK_WIDTH:
+		# Only sustained travel opposite the track direction counts. A sideways
+		# slide, a spin or a brief reverse does not build up the timer.
+		var dir := _track_dir(idx)
+		dir.y = 0.0
+		wrong_now = (vel / speed).dot(dir.normalized()) < WRONG_WAY_DOT
+
+	var t := float(racer.get("wrong_time", 0.0))
+	t = minf(t + delta, 3.0) if wrong_now else maxf(t - delta * 2.0, 0.0)
+	racer["wrong_time"] = t
+
+	var active := bool(racer.get("wrong_active", false))
+	if not active and t >= WRONG_WAY_TRIGGER:
+		active = true
+	elif active and t < WRONG_WAY_TRIGGER * 0.55:
+		# Small hysteresis stops the warning flickering on a wobble.
+		active = false
+	racer["wrong_active"] = active
+
+
+func _update_wrong_way_hud() -> void:
+	if wrong_way_p1 == null:
+		return
+	var p1_active := not player_racer.is_empty() and bool(player_racer.get("wrong_active", false))
+	wrong_way_p1.visible = p1_active
+	if p1_active:
+		wrong_way_p1.modulate = Color(1, 1, 1, 0.62 + 0.38 * absf(sin(menu_clock * 7.0)))
+
+	var p2_active := two_player and not player2_racer.is_empty() \
+			and bool(player2_racer.get("wrong_active", false))
+	if wrong_way_p2 != null:
+		wrong_way_p2.visible = p2_active
+		if p2_active:
+			wrong_way_p2.modulate = Color(1, 1, 1, 0.62 + 0.38 * absf(sin(menu_clock * 7.0)))
+
+
+func _clear_wrong_way_ui() -> void:
+	if wrong_way_p1 != null:
+		wrong_way_p1.visible = false
+		wrong_way_p1.modulate = Color.WHITE
+	if wrong_way_p2 != null:
+		wrong_way_p2.visible = false
+		wrong_way_p2.modulate = Color.WHITE
 
 
 func _update_cameras(delta: float) -> void:
