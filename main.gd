@@ -172,7 +172,7 @@ func _mat(c: Color, rough := 0.8, metal := 0.0) -> StandardMaterial3D:
 	return m
 
 
-func _box(size: Vector3, xf: Transform3D, mat: Material, collide := false) -> void:
+func _box(size: Vector3, xf: Transform3D, mat: Material, collide := false) -> StaticBody3D:
 	var mi := MeshInstance3D.new()
 	var bm := BoxMesh.new()
 	bm.size = size
@@ -188,9 +188,11 @@ func _box(size: Vector3, xf: Transform3D, mat: Material, collide := false) -> vo
 		cs.shape = bs
 		body.add_child(cs)
 		add_child(body)
+		return body
 	else:
 		mi.transform = xf
 		add_child(mi)
+		return null
 
 
 func _build_environment() -> void:
@@ -222,8 +224,10 @@ func _build_environment() -> void:
 	_apply_graphics_settings()
 
 	# Big grass ground
-	_box(Vector3(1800, 1, 1800), Transform3D(Basis.IDENTITY, Vector3(20, -0.6, -110)),
+	var ground := _box(Vector3(1800, 1, 1800), Transform3D(Basis.IDENTITY, Vector3(20, -0.6, -110)),
 			_mat(Color(0.2, 0.4, 0.17), 1.0), true)
+	if ground != null:
+		ground.set_meta("surface", "grass")
 
 
 func _sample_track() -> void:
@@ -277,8 +281,10 @@ func _build_track() -> void:
 		var mid := (a + b) * 0.5
 		var piece := seg_len + 1.8   # overlap so there are no gaps in curves
 
-		_box(Vector3(TRACK_WIDTH, 0.2, piece),
+		var road := _box(Vector3(TRACK_WIDTH, 0.2, piece),
 				Transform3D(bs, mid + Vector3(0, -0.05, 0)), road_mat, true)
+		if road != null:
+			road.set_meta("surface", "asphalt")
 
 		for side in [-1.0, 1.0]:
 			var off: Vector3 = bs.x * side

@@ -15,12 +15,41 @@ const REDLINE := 7000.0
 const UPSHIFT_RPM := 6300.0
 const DOWNSHIFT_RPM := 2400.0
 const MAX_TORQUE := 400.0        # engine torque in Nm
-const MAX_BRAKE := 45.0          # brake strength
+const MAX_BRAKE := 48.0          # brake strength
 const REVERSE_FORCE := 2500.0
 const MAX_REVERSE_SPEED := 10.0  # m/s
-const STEER_GRIP := 40.0         # higher = more steering at speed
-const FRONT_GRIP := 1.7
-const REAR_GRIP := 1.6
+
+# Steering: full lock at low speed, a small angle at high speed, smooth in between.
+const STEER_LOW_ANGLE := 0.42    # rad
+const STEER_HIGH_ANGLE := 0.035 # rad
+const STEER_HIGH_SPEED := 38.0   # m/s where steering reaches its minimum
+const STEER_RATE_LOW := 3.5      # how fast the wheel turns at low speed
+const STEER_RATE_HIGH := 2.2     # ... and at high speed
+# Reversing direction and returning to centre react faster than building lock,
+# so countersteering does not feel delayed.
+const STEER_COUNTER_RATE_LOW := 7.0   # reversing direction at low speed
+const STEER_COUNTER_RATE_HIGH := 4.5  # ... and at high speed
+const STEER_CENTER_RATE_LOW := 6.0    # releasing toward centre at low speed
+const STEER_CENTER_RATE_HIGH := 4.0   # ... and at high speed
+
+# Pedal smoothing: keyboard input is digital, so ramp it like a real pedal.
+const THROTTLE_RISE := 5.0
+const THROTTLE_FALL := 9.0
+const BRAKE_RISE := 14.0
+const BRAKE_FALL := 12.0
+
+# Tyres and drifting.
+const FRONT_GRIP := 1.8
+const REAR_GRIP := 1.7
+const HANDBRAKE_GRIP := 1.35    # rear grip while the handbrake is held
+const DRIFT_RECOVERY := 5.0      # how fast rear grip returns after release
+const STABILITY_ASSIST := 2000.0 # mild yaw damping once a drift gets too sideways
+
+# Surfaces (detected from the collider under the car).
+const GRASS_GRIP := 0.62
+const GRASS_POWER := 0.55
+const GRASS_DRAG := 160.0
+const SURFACE_CHECK_INTERVAL := 0.1
 
 # ---------- Nitro ----------
 const NITRO_FORCE := 9000.0      # extra push in newtons
@@ -46,9 +75,17 @@ var nitro_amount := 1.0
 var nitro_boosting := false
 
 var _steer_input := 0.0
+var _steer_reversing := false
 var _shift_timer := 0.0
 var _throttle := 0.0
+var _throttle_smooth := 0.0
+var _brake_smooth := 0.0
+var _rear_grip := REAR_GRIP
+var _front_wheels: Array[VehicleWheel3D] = []
 var _rear_wheels: Array[VehicleWheel3D] = []
+var _surface := "asphalt"
+var _surface_timer := 0.0
+var _surface_query: PhysicsRayQueryParameters3D
 var _nitro_flames: Array[MeshInstance3D] = []
 var _playback: AudioStreamGeneratorPlayback
 var _phase := 0.0
@@ -64,6 +101,10 @@ func _ready() -> void:
 	_build_nitro_flames()
 	if sound_enabled:
 		_build_sound()
+	# One short downward ray, refreshed a few times per second, finds the surface.
+	_surface_query = PhysicsRayQueryParameters3D.create(Vector3.ZERO, Vector3.ZERO,
+			0xFFFFFFFF, [get_rid()])
+	_surface_query.collide_with_areas = false
 
 
 func respawn(xf: Transform3D) -> void:
@@ -72,6 +113,12 @@ func respawn(xf: Transform3D) -> void:
 	global_transform = xf
 	gear = 1
 	_steer_input = 0.0
+	_steer_reversing = false
+	_throttle_smooth = 0.0
+	_brake_smooth = 0.0
+	_rear_grip = REAR_GRIP
+	_surface = "asphalt"
+	_surface_timer = 0.0
 	nitro_amount = 1.0
 	nitro_boosting = false
 	for f in _nitro_flames:
@@ -103,6 +150,12 @@ func _physics_process(delta: float) -> void:
 	forward_speed = -global_transform.basis.z.dot(linear_velocity)
 	speed_kmh = linear_velocity.length() * 3.6
 
+	# Refresh the surface under the car a few times a second (one cheap ray).
+	_surface_timer -= delta
+	if _surface_timer <= 0.0:
+		_surface_timer = SURFACE_CHECK_INTERVAL
+		_sample_surface()
+
 	var throttle := 0.0
 	var brake_in := 0.0
 	var hand := false
@@ -133,13 +186,41 @@ func _physics_process(delta: float) -> void:
 		brake_in = float(drive["brake"])
 		hand = bool(drive["handbrake"])
 		target = float(drive["steer"])
+	# Ramp the pedals for keyboard players so throttle/brake do not snap on.
+	if ai_mode or controls_locked:
+		_throttle_smooth = throttle
+		_brake_smooth = brake_in
+	else:
+		var t_rate := THROTTLE_RISE if throttle > _throttle_smooth else THROTTLE_FALL
+		var b_rate := BRAKE_RISE if brake_in > _brake_smooth else BRAKE_FALL
+		_throttle_smooth = move_toward(_throttle_smooth, throttle, t_rate * delta)
+		_brake_smooth = move_toward(_brake_smooth, brake_in, b_rate * delta)
+		throttle = _throttle_smooth
+		brake_in = _brake_smooth
 	_throttle = throttle
 
-	# --- Steering: fast response at low speed, small angle at high speed
-	var rate := 4.0 if target != 0.0 else 6.0
-	_steer_input = move_toward(_steer_input, target, rate * delta)
-	var v2 := maxf(forward_speed * forward_speed, 1.0)
-	var max_angle := clampf(STEER_GRIP / v2, 0.05, 0.55)
+	# --- Steering: full lock at low speed, a small angle at high speed
+	var steer_speed := clampf(absf(forward_speed) / STEER_HIGH_SPEED, 0.0, 1.0)
+	steer_speed = steer_speed * steer_speed * (3.0 - 2.0 * steer_speed)
+	var max_angle := lerpf(STEER_LOW_ANGLE, STEER_HIGH_ANGLE, steer_speed)
+	var steer_rate := lerpf(STEER_RATE_LOW, STEER_RATE_HIGH, steer_speed)
+	# Player steering reacts faster when reversing or unwinding toward centre.
+	# AI keeps the original base rate so its driving is unchanged.
+	if not ai_mode:
+		if absf(target) < 0.001:
+			_steer_reversing = false
+			steer_rate = lerpf(STEER_CENTER_RATE_LOW, STEER_CENTER_RATE_HIGH, steer_speed)
+		elif absf(_steer_input) > 0.001:
+			if signf(target) != signf(_steer_input):
+				_steer_reversing = true
+			if not _steer_reversing and signf(target) == signf(_steer_input) \
+					and absf(target) < absf(_steer_input):
+				steer_rate = lerpf(STEER_CENTER_RATE_LOW, STEER_CENTER_RATE_HIGH, steer_speed)
+			elif _steer_reversing:
+				steer_rate = lerpf(STEER_COUNTER_RATE_LOW, STEER_COUNTER_RATE_HIGH, steer_speed)
+				if absf(_steer_input) >= absf(target) - 0.001:
+					_steer_reversing = false
+	_steer_input = move_toward(_steer_input, target, steer_rate * delta)
 	steering = _steer_input * max_angle
 
 	# --- Engine rpm and automatic gearbox
@@ -160,26 +241,45 @@ func _physics_process(delta: float) -> void:
 	# --- Throttle, brake, reverse
 	var engine := 0.0
 	var brk := 0.0
+	var power_scale := GRASS_POWER if _surface == "grass" else 1.0
 	if throttle > 0.0:
 		if forward_speed < -1.0:
 			brk = MAX_BRAKE * 0.6
 		elif _shift_timer <= 0.0:
 			var torque := _engine_torque(maxf(drive_rpm, 2200.0))
 			# 2 driven wheels, each gets half of the wheel force
-			engine = torque * ratio * FINAL_DRIVE * 0.9 / WHEEL_R / 2.0 * throttle
+			engine = torque * ratio * FINAL_DRIVE * 0.9 / WHEEL_R / 2.0 * throttle * power_scale
 	if brake_in > 0.0:
 		if forward_speed > 1.0:
 			engine = 0.0
-			brk = MAX_BRAKE * brake_in
+			# Ease the last few km/h so the car does not stop with a jerk.
+			var brake_scale := clampf(forward_speed / 6.0, 0.45, 1.0)
+			brk = MAX_BRAKE * brake_in * brake_scale
 		elif throttle == 0.0 and forward_speed > -MAX_REVERSE_SPEED:
-			engine = -REVERSE_FORCE * brake_in
+			engine = -REVERSE_FORCE * brake_in * power_scale
 
-	# --- Handbrake: rear wheels lose grip (drift) and the car slows a bit
-	for w in _rear_wheels:
-		w.wheel_friction_slip = 0.6 if hand else REAR_GRIP
+	# --- Tyres: surface grip, handbrake drift and smooth recovery
+	var grip_scale := GRASS_GRIP if _surface == "grass" else 1.0
 	if hand:
 		engine = 0.0
 		brk = maxf(brk, MAX_BRAKE * 0.3)
+		_rear_grip = HANDBRAKE_GRIP
+	else:
+		_rear_grip = move_toward(_rear_grip, REAR_GRIP * grip_scale,
+				DRIFT_RECOVERY * (1.0 + absf(_steer_input)) * delta)
+	for w in _front_wheels:
+		w.wheel_friction_slip = FRONT_GRIP * grip_scale
+	for w in _rear_wheels:
+		w.wheel_friction_slip = _rear_grip
+
+	# Once the handbrake is released and the car is very sideways, add a small
+	# amount of yaw damping so the slide can be caught instead of spinning out.
+	if not hand and absf(forward_speed) > 8.0:
+		var local_v: Vector3 = global_transform.basis.inverse() * linear_velocity
+		var slip := atan2(absf(local_v.x), maxf(-local_v.z, 0.5))
+		if slip > 0.2:
+			var assist := clampf((slip - 0.2) * 3.0, 0.0, 1.0)
+			apply_torque(-global_transform.basis.y * angular_velocity.y * STABILITY_ASSIST * assist)
 
 	# Godot pushes the car toward local +Z for positive engine_force,
 	# but this car's nose points to -Z, so the sign is flipped here.
@@ -203,7 +303,27 @@ func _physics_process(delta: float) -> void:
 	var v := linear_velocity
 	var speed := v.length()
 	apply_central_force(-v * speed * 0.42 - v * 15.0)
+	if _surface == "grass":
+		# Grass scrubs speed and makes the car feel heavy under the wheels.
+		apply_central_force(-v * GRASS_DRAG)
 	apply_central_force(-global_transform.basis.y * speed * speed * 0.5)
+
+
+func _sample_surface() -> void:
+	if _surface_query == null:
+		return
+	var from := global_position + Vector3(0.0, 0.1, 0.0)
+	_surface_query.from = from
+	_surface_query.to = from - Vector3(0.0, 2.2, 0.0)
+	_surface_query.exclude = [get_rid()]
+	var hit := get_world_3d().direct_space_state.intersect_ray(_surface_query)
+	if hit.is_empty():
+		return  # airborne: keep the last known surface
+	var collider = hit.get("collider")
+	if collider != null and collider.has_meta("surface"):
+		_surface = str(collider.get_meta("surface"))
+	else:
+		_surface = "asphalt"
 
 
 func _engine_torque(r: float) -> float:
@@ -360,6 +480,8 @@ func _build_wheels() -> void:
 		add_child(w)
 		if not front:
 			_rear_wheels.append(w)
+		else:
+			_front_wheels.append(w)
 
 		# Move the wheel model under the physics wheel so it steers and spins
 		g.get_parent().remove_child(g)
