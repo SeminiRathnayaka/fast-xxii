@@ -51,6 +51,20 @@ const GRASS_POWER := 0.55
 const GRASS_DRAG := 160.0
 const SURFACE_CHECK_INTERVAL := 0.1
 
+# Tyre smoke: visual only, driven by the slip the physics already produces.
+const SMOKE_MIN_SPEED := 5.0          # m/s (~18 km/h): no smoke at walking pace
+const SMOKE_SPEED_RANGE := 12.0       # speed above the minimum for full smoke
+const SMOKE_SLIP_START := 0.26        # rad (~15 deg) body slip where smoke starts
+const SMOKE_SLIP_FULL := 0.75         # rad (~43 deg) body slip for full smoke
+const SMOKE_LATERAL_START := 2.8      # m/s sideways before the body slide counts
+const SMOKE_LATERAL_RANGE := 8.0
+const SMOKE_REAR_GRIP_START := 0.55   # average rear skid-info where grip is gone
+const SMOKE_REAR_GRIP_RANGE := 0.55
+const SMOKE_BRAKE_GRIP := 0.45        # only smoke under braking when grip is this low
+const SMOKE_RISE := 7.0               # intensity units gained per second
+const SMOKE_FALL := 2.2               # ... and lost when the slide ends
+const SMOKE_EMIT_LEVEL := 0.03        # below this the emitters are switched off
+
 # ---------- Nitro ----------
 const NITRO_FORCE := 9000.0      # extra push in newtons
 const NITRO_DRAIN := 0.34        # tank fraction used per second
@@ -86,6 +100,10 @@ var _rear_wheels: Array[VehicleWheel3D] = []
 var _surface := "asphalt"
 var _surface_timer := 0.0
 var _surface_query: PhysicsRayQueryParameters3D
+var _smoke_emitters: Array[GPUParticles3D] = []
+var _smoke_level := 0.0
+var _smoke_target := 0.0
+var _handbrake_active := false
 var _nitro_flames: Array[MeshInstance3D] = []
 var _playback: AudioStreamGeneratorPlayback
 var _phase := 0.0
@@ -98,6 +116,7 @@ func _ready() -> void:
 	center_of_mass = Vector3(0, 0.25, 0.1)
 	_build_body()
 	_build_wheels()
+	_build_tire_smoke()
 	_build_nitro_flames()
 	if sound_enabled:
 		_build_sound()
@@ -121,8 +140,12 @@ func respawn(xf: Transform3D) -> void:
 	_surface_timer = 0.0
 	nitro_amount = 1.0
 	nitro_boosting = false
+	_handbrake_active = false
+	_smoke_target = 0.0
+	_smoke_level = 0.0
 	for f in _nitro_flames:
 		f.visible = false
+	_clear_tire_smoke()
 
 
 func _act(action: String) -> String:
@@ -198,6 +221,7 @@ func _physics_process(delta: float) -> void:
 		throttle = _throttle_smooth
 		brake_in = _brake_smooth
 	_throttle = throttle
+	_handbrake_active = hand
 
 	# --- Steering: full lock at low speed, a small angle at high speed
 	var steer_speed := clampf(absf(forward_speed) / STEER_HIGH_SPEED, 0.0, 1.0)
@@ -307,6 +331,172 @@ func _physics_process(delta: float) -> void:
 		# Grass scrubs speed and makes the car feel heavy under the wheels.
 		apply_central_force(-v * GRASS_DRAG)
 	apply_central_force(-global_transform.basis.y * speed * speed * 0.5)
+
+	# --- Tyre smoke: purely visual, reading the slip produced above.
+	_update_tire_smoke(delta)
+
+
+func _build_tire_smoke() -> void:
+	# Two tiny GPU systems, one per rear tyre. They are created once per car and
+	# reused for the whole race (restarts respawn the same cars).
+	var mesh := QuadMesh.new()
+	mesh.size = Vector2(0.8, 0.8)
+	mesh.material = _make_smoke_material()
+	for w in _rear_wheels:
+		var smoke := GPUParticles3D.new()
+		smoke.name = "TyreSmoke"
+		smoke.amount = 20
+		smoke.lifetime = 0.65
+		smoke.fixed_fps = 30
+		smoke.randomness = 0.5
+		smoke.local_coords = false
+		smoke.visibility_aabb = AABB(Vector3(-6, -2, -4), Vector3(12, 10, 30))
+		smoke.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		smoke.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		smoke.emitting = false
+		smoke.amount_ratio = 0.0
+		smoke.process_material = _make_smoke_process()
+		smoke.draw_pass_1 = mesh
+		# The wheel node sits at the suspension connection point; drop to the
+		# contact patch so the plume starts at the tyre, just above the road.
+		smoke.position = w.position + Vector3(0.0,
+				-(REST_LENGTH - SAG) - WHEEL_R + 0.12, 0.15)
+		add_child(smoke)
+		_smoke_emitters.append(smoke)
+
+
+func _make_smoke_material() -> StandardMaterial3D:
+	# Soft round puff generated in code: no external textures or dependencies.
+	var grad := Gradient.new()
+	grad.set_color(0, Color(1, 1, 1, 1))
+	grad.set_color(1, Color(1, 1, 1, 0))
+	var tex := GradientTexture2D.new()
+	tex.gradient = grad
+	tex.fill = GradientTexture2D.FILL_RADIAL
+	tex.fill_from = Vector2(0.5, 0.5)
+	tex.fill_to = Vector2(1.0, 0.5)
+	tex.width = 64
+	tex.height = 64
+
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color.WHITE
+	mat.albedo_texture = tex
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mat.billboard_keep_scale = true
+	mat.vertex_color_use_as_albedo = true
+	mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.disable_receive_shadows = true
+	return mat
+
+
+func _make_smoke_process() -> ParticleProcessMaterial:
+	var pm := ParticleProcessMaterial.new()
+	pm.direction = Vector3(0, 1, 0)
+	pm.spread = 32.0
+	pm.gravity = Vector3(0, 0.8, 0)
+	pm.initial_velocity_min = 0.7
+	pm.initial_velocity_max = 1.5
+	pm.damping_min = 0.3
+	pm.damping_max = 0.8
+	pm.inherit_velocity_ratio = 0.2
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+	pm.emission_sphere_radius = 0.1
+	pm.scale_min = 0.55
+	pm.scale_max = 1.0
+
+	# Puffs grow as they age, then fade out instead of popping.
+	var scale := Curve.new()
+	scale.add_point(Vector2(0.0, 0.35))
+	scale.add_point(Vector2(0.35, 0.8))
+	scale.add_point(Vector2(1.0, 1.6))
+	var scale_tex := CurveTexture.new()
+	scale_tex.curve = scale
+	pm.scale_curve = scale_tex
+
+	var color := Gradient.new()
+	color.set_color(0, Color(0.86, 0.86, 0.88, 0.0))
+	color.set_color(1, Color(0.72, 0.72, 0.75, 0.0))
+	color.add_point(0.12, Color(0.92, 0.92, 0.94, 0.42))
+	color.add_point(0.55, Color(0.82, 0.82, 0.85, 0.30))
+	var color_tex := GradientTexture1D.new()
+	color_tex.gradient = color
+	pm.color_ramp = color_tex
+	return pm
+
+
+func _clear_tire_smoke() -> void:
+	for smoke in _smoke_emitters:
+		if smoke.is_inside_tree():
+			# restart() clears live particles, then we immediately stop emission.
+			smoke.restart()
+		smoke.emitting = false
+		smoke.amount_ratio = 0.0
+
+
+func _update_tire_smoke(delta: float) -> void:
+	_smoke_target = _compute_smoke_target()
+	var rate := SMOKE_RISE if _smoke_target > _smoke_level else SMOKE_FALL
+	_smoke_level = move_toward(_smoke_level, _smoke_target, rate * delta)
+	if _smoke_level < SMOKE_EMIT_LEVEL and _smoke_target <= 0.0:
+		_smoke_level = 0.0
+
+	for i in _smoke_emitters.size():
+		var smoke := _smoke_emitters[i]
+		var ratio := 0.0
+		if _smoke_level > SMOKE_EMIT_LEVEL and i < _rear_wheels.size() \
+				and _rear_wheels[i].is_in_contact():
+			ratio = clampf(_smoke_level, 0.0, 1.0)
+		if absf(smoke.amount_ratio - ratio) > 0.01:
+			smoke.amount_ratio = ratio
+		smoke.emitting = ratio > 0.0
+
+
+func _compute_smoke_target() -> float:
+	# Grass and unknown surfaces never make asphalt smoke.
+	if _surface != "asphalt" or _smoke_emitters.is_empty():
+		return 0.0
+	var speed := linear_velocity.length()
+	if speed < SMOKE_MIN_SPEED:
+		return 0.0
+
+	var local_v: Vector3 = global_transform.basis.inverse() * linear_velocity
+	var lateral := absf(local_v.x)
+	var slip := atan2(lateral, maxf(absf(local_v.z), 0.5))
+	var speed_f := clampf((speed - SMOKE_MIN_SPEED) / SMOKE_SPEED_RANGE, 0.0, 1.0)
+
+	# Body sliding sideways beyond what a normal cornering line produces.
+	var slip_f := clampf((slip - SMOKE_SLIP_START)
+			/ (SMOKE_SLIP_FULL - SMOKE_SLIP_START), 0.0, 1.0)
+	var lateral_f := clampf((lateral - SMOKE_LATERAL_START) / SMOKE_LATERAL_RANGE, 0.0, 1.0)
+	var target := maxf(slip_f, lateral_f) * speed_f
+
+	# Rear tyres close to the limit. Averaging both contact patches avoids a
+	# single loaded wheel in a clean corner triggering smoke.
+	var grip_sum := 0.0
+	var grip_count := 0
+	for w in _rear_wheels:
+		if w.is_in_contact():
+			grip_sum += w.get_skidinfo()
+			grip_count += 1
+	var avg_grip := 1.0
+	if grip_count > 0:
+		avg_grip = grip_sum / float(grip_count)
+		var grip_f := clampf((SMOKE_REAR_GRIP_START - avg_grip) / SMOKE_REAR_GRIP_RANGE, 0.0, 1.0)
+		target = maxf(target, grip_f * speed_f)
+
+	# Handbrake: locked rear tyres scrub even before the body steps out.
+	if _handbrake_active:
+		var hand_f := 0.55 + 0.45 * clampf(absf(_steer_input), 0.0, 1.0)
+		target = maxf(target, hand_f * speed_f)
+
+	# Hard braking only smokes when the rear tyres are genuinely over the limit.
+	if _brake_smooth > 0.8 and avg_grip < SMOKE_BRAKE_GRIP:
+		target = maxf(target, 0.25 * speed_f)
+
+	return clampf(target, 0.0, 1.0)
 
 
 func _sample_surface() -> void:
