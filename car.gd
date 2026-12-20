@@ -9,6 +9,54 @@ const SAG := 0.045               # how much the springs compress when the car st
 const MODEL_PATH := "res://car_model.glb"
 const MODEL_SHIFT_Z := 2.3       # moves the model so the car origin sits between the axles
 const MODEL_Y := 0.0             # model height offset (calibrated so wheels match the body)
+const DEMON_PATH := "res://dodge_demon_hpe1200.glb"
+const MODEL_SUPRA := 0
+const MODEL_DEMON := 1
+# Per-model visual and wheel data. The Supra keeps its original marker-based
+# setup; the Demon is scaled so its built-in wheels match WHEEL_R, then its
+# wheel positions are taken from the model's actual axles.
+const MODEL_DEFS := [
+	{
+		"path": MODEL_PATH,
+		"scale": 1.0,
+		"offset": Vector3(0.0, MODEL_Y, MODEL_SHIFT_Z),
+		"rotation_y": 0.0,
+		# The Supra GLB has one paint material. Its source albedo is black, so
+		# the selected colour is applied directly and no other material is touched.
+		"tint_material": "body_color_supra.001",
+		"direct_tint": true,
+		"use_wheel_markers": true,
+		"colliders": [
+			{"size": Vector3(1.8, 0.48, 4.7), "pos": Vector3(0.0, 0.46, 0.36)},
+			{"size": Vector3(1.4, 0.34, 1.85), "pos": Vector3(0.0, 0.87, 0.825)},
+		],
+	},
+	{
+		"path": DEMON_PATH,
+		"scale": 0.0008778626,
+		# The supplied GLB has its nose at local +Z, opposite to the car's
+		# forward (-Z) axis, so the visual model is yawed 180 degrees. The
+		# offset is recentred for that rotation; it does not affect physics.
+		"offset": Vector3(1.045534, 0.0, -2.321),
+		"rotation_y": PI,
+		# The visible exterior paint on the Demon is the "black2" material
+		# (on the Material22 mesh). The material named "body" only covers
+		# small hidden/internal pieces, so it must not be used for paint.
+		"tint_material": "black2",
+		"direct_tint": true,
+		"use_wheel_markers": false,
+		"colliders": [
+			{"size": Vector3(2.0, 0.56, 4.7), "pos": Vector3(0.0, 0.50, -0.02)},
+			{"size": Vector3(1.7, 0.45, 2.3), "pos": Vector3(0.0, 1.0, 0.30)},
+		],
+		"wheels": [
+			{"pos": Vector3(-0.7644, 0.345, -1.4571), "front": true},
+			{"pos": Vector3(0.7644, 0.345, -1.4571), "front": true},
+			{"pos": Vector3(-0.8002, 0.345, 1.3455), "front": false},
+			{"pos": Vector3(0.8002, 0.345, 1.3455), "front": false},
+		],
+	},
+]
 const FINAL_DRIVE := 3.4
 const IDLE_RPM := 1000.0
 const REDLINE := 7000.0
@@ -84,6 +132,7 @@ var ai_speed_limit := 60.0          # km/h the AI tries to hold
 var controls_locked := false        # countdown / menu
 var sound_enabled := true           # only the player car makes engine noise
 var body_tint := Color.WHITE        # tints the body paint so cars are distinguishable
+var model_index := MODEL_SUPRA      # which car model this body uses
 var action_prefix := ""             # "" = single player, "p1_" / "p2_" = split screen
 var nitro_amount := 1.0
 var nitro_boosting := false
@@ -97,6 +146,7 @@ var _brake_smooth := 0.0
 var _rear_grip := REAR_GRIP
 var _front_wheels: Array[VehicleWheel3D] = []
 var _rear_wheels: Array[VehicleWheel3D] = []
+var _colliders: Array[CollisionShape3D] = []
 var _surface := "asphalt"
 var _surface_timer := 0.0
 var _surface_query: PhysicsRayQueryParameters3D
@@ -566,27 +616,89 @@ func _add_collider(size: Vector3, pos: Vector3) -> void:
 	cs.shape = bs
 	cs.position = pos
 	add_child(cs)
+	_colliders.append(cs)
+
+
+func _model_def() -> Dictionary:
+	return MODEL_DEFS[clampi(model_index, 0, MODEL_DEFS.size() - 1)]
 
 
 # Converts a point from the model's own space to this car's space
 func _m(p: Vector3) -> Vector3:
-	return Vector3(p.x, p.y + MODEL_Y, p.z + MODEL_SHIFT_Z)
+	var offset: Vector3 = _model_def()["offset"]
+	return p + offset
+
+
+# Switches this car to another model before a race. The car is rebuilt in
+# place, so restarts and menu returns never create duplicate visual systems.
+func set_model(index: int) -> void:
+	var new_index := clampi(index, 0, MODEL_DEFS.size() - 1)
+	if new_index == model_index and _model != null:
+		return
+	model_index = new_index
+	if _model != null:
+		_rebuild_visuals()
+
+
+func _rebuild_visuals() -> void:
+	for smoke in _smoke_emitters:
+		if smoke.get_parent() == self:
+			remove_child(smoke)
+		smoke.queue_free()
+	_smoke_emitters.clear()
+
+	for w in _front_wheels:
+		if w.get_parent() == self:
+			remove_child(w)
+		w.queue_free()
+	for w in _rear_wheels:
+		if w.get_parent() == self:
+			remove_child(w)
+		w.queue_free()
+	_front_wheels.clear()
+	_rear_wheels.clear()
+
+	for c in _colliders:
+		if c.get_parent() == self:
+			remove_child(c)
+		c.queue_free()
+	_colliders.clear()
+
+	if _model != null:
+		if _model.get_parent() == self:
+			remove_child(_model)
+		_model.queue_free()
+		_model = null
+	_orig_mats.clear()
+
+	_build_body()
+	_build_wheels()
+	_build_tire_smoke()
 
 
 func _build_body() -> void:
-	var scene := load(MODEL_PATH) as PackedScene
+	var def := _model_def()
+	var scene := load(str(def["path"])) as PackedScene
 	_model = scene.instantiate() as Node3D
-	_model.position = Vector3(0, MODEL_Y, MODEL_SHIFT_Z)
+	var model_scale := float(def["scale"])
+	var model_offset: Vector3 = def["offset"]
+	_model.scale = Vector3.ONE * model_scale
+	_model.rotation.y = float(def["rotation_y"])
+	_model.position = model_offset
 	add_child(_model)
 	_apply_tint()
 
 	# Simple box colliders around the body and the cabin
-	_add_collider(Vector3(1.8, 0.48, 4.7), _m(Vector3(0, 0.46, -1.94)))
-	_add_collider(Vector3(1.4, 0.34, 1.85), _m(Vector3(0, 0.87, -1.475)))
+	for c in def["colliders"]:
+		var size: Vector3 = c["size"]
+		var pos: Vector3 = c["pos"]
+		_add_collider(size, pos)
 
 
-# Multiplies the body paint with body_tint. Glass and other transparent
-# materials are left alone so the windows still look like windows.
+# Applies body_tint only to the model's paint material ("body_color_supra.001"
+# for the Supra, "black2" for the Demon). Each painted surface gets its own
+# duplicated material, so glass, tyres, lights, rims, chrome and trim are
+# untouched and cars never share mutable paint state.
 func set_body_tint(c: Color) -> void:
 	body_tint = c
 	if _model != null:
@@ -594,6 +706,9 @@ func set_body_tint(c: Color) -> void:
 
 
 func _apply_tint() -> void:
+	var def := _model_def()
+	var paint_material := str(def["tint_material"])
+	var direct_tint := bool(def["direct_tint"])
 	for mi in _model.find_children("*", "MeshInstance3D", true, false):
 		var mesh: Mesh = (mi as MeshInstance3D).mesh
 		if mesh == null:
@@ -609,15 +724,16 @@ func _apply_tint() -> void:
 			if s >= originals.size():
 				continue
 			var orig = originals[s]
-			if body_tint == Color.WHITE:
+			if orig == null or str(orig.resource_name) != paint_material:
 				(mi as MeshInstance3D).set_surface_override_material(s, null)
-			elif orig is StandardMaterial3D:
+				continue
+			if orig is StandardMaterial3D:
 				var sm := orig as StandardMaterial3D
 				if sm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
 					(mi as MeshInstance3D).set_surface_override_material(s, null)
 					continue
 				var copy := sm.duplicate() as StandardMaterial3D
-				copy.albedo_color = sm.albedo_color * body_tint
+				copy.albedo_color = body_tint if direct_tint else sm.albedo_color * body_tint
 				(mi as MeshInstance3D).set_surface_override_material(s, copy)
 
 
@@ -648,32 +764,48 @@ func _build_nitro_flames() -> void:
 
 
 func _build_wheels() -> void:
-	# The model has four groups called "Empty..." - one per wheel.
-	var groups := _model.find_children("Empty*", "Node3D", true, false)
-	for g in groups:
-		var rel: Transform3D = _model.global_transform.affine_inverse() * (g as Node3D).global_transform
-		var front := rel.origin.z < -MODEL_SHIFT_Z
-		var w := VehicleWheel3D.new()
-		# connection point = wheel centre + rest length (minus the sag at rest)
-		w.position = _m(rel.origin) + Vector3(0, REST_LENGTH - SAG, 0)
-		w.wheel_radius = WHEEL_R
-		w.wheel_rest_length = REST_LENGTH
-		w.suspension_travel = 0.22
-		w.suspension_stiffness = 55.0
-		w.suspension_max_force = 14000.0
-		w.damping_compression = 0.6
-		w.damping_relaxation = 0.8
-		w.wheel_friction_slip = FRONT_GRIP if front else REAR_GRIP
-		w.wheel_roll_influence = 0.25
-		w.use_as_steering = front
-		w.use_as_traction = not front
-		add_child(w)
-		if not front:
-			_rear_wheels.append(w)
-		else:
-			_front_wheels.append(w)
+	var def := _model_def()
+	if bool(def["use_wheel_markers"]):
+		# The Supra has four groups called "Empty..." - one per wheel.
+		var groups := _model.find_children("Empty*", "Node3D", true, false)
+		var offset: Vector3 = def["offset"]
+		for g in groups:
+			var rel: Transform3D = _model.global_transform.affine_inverse() * (g as Node3D).global_transform
+			var front := rel.origin.z < -offset.z
+			_make_wheel(_m(rel.origin), front, g as Node3D, rel)
+	else:
+		# The Demon's wheels are part of its body mesh, so they stay in place
+		# and the invisible physics wheels are placed on its real axles.
+		for entry in def.get("wheels", []):
+			var pos: Vector3 = entry["pos"]
+			var front: bool = bool(entry["front"])
+			_make_wheel(pos, front)
 
+
+func _make_wheel(center: Vector3, front: bool, visual: Node3D = null,
+		rel := Transform3D()) -> void:
+	var w := VehicleWheel3D.new()
+	# connection point = wheel centre + rest length (minus the sag at rest)
+	w.position = center + Vector3(0, REST_LENGTH - SAG, 0)
+	w.wheel_radius = WHEEL_R
+	w.wheel_rest_length = REST_LENGTH
+	w.suspension_travel = 0.22
+	w.suspension_stiffness = 55.0
+	w.suspension_max_force = 14000.0
+	w.damping_compression = 0.6
+	w.damping_relaxation = 0.8
+	w.wheel_friction_slip = FRONT_GRIP if front else REAR_GRIP
+	w.wheel_roll_influence = 0.25
+	w.use_as_steering = front
+	w.use_as_traction = not front
+	add_child(w)
+	if front:
+		_front_wheels.append(w)
+	else:
+		_rear_wheels.append(w)
+
+	if visual != null:
 		# Move the wheel model under the physics wheel so it steers and spins
-		g.get_parent().remove_child(g)
-		w.add_child(g)
-		g.transform = Transform3D(rel.basis, Vector3.ZERO)
+		visual.get_parent().remove_child(visual)
+		w.add_child(visual)
+		visual.transform = Transform3D(rel.basis, Vector3.ZERO)

@@ -12,13 +12,6 @@ const DEFAULT_LAPS := 3
 const LAP_OPTIONS := [1, 2, 3, 5, 8]
 
 const RACER_NAMES := ["Viper", "Blaze", "Ghost", "Nitro", "Bolt"]
-const RACER_COLORS := [
-	Color(0.95, 0.18, 0.12),
-	Color(0.15, 0.42, 0.95),
-	Color(1.0, 0.78, 0.1),
-	Color(0.2, 0.85, 0.35),
-	Color(0.72, 0.26, 0.9),
-]
 
 const CAR_COLORS := [
 	Color(0.95, 0.14, 0.11),
@@ -34,6 +27,10 @@ const CAR_COLORS := [
 ]
 const COLOR_NAMES := ["Rosso Red", "Sunset Orange", "Racing Yellow", "Acid Green", "Teal",
 	"Monaco Blue", "Violet", "Pink", "Pearl White", "Midnight Black"]
+const CAR_MODEL_NAMES := ["SUPRA", "DODGE DEMON HPE1200"]
+# Automatic AI colour order: distinct, bright colours first so rivals stand out
+# from the default player colours. Every AI takes the first unused entry.
+const AI_COLOR_ORDER := [2, 3, 9, 8, 4, 1, 6, 7, 0, 5]
 
 # Track shape: the cars drive through these points in order.
 var control_points: Array[Vector2] = [
@@ -75,8 +72,13 @@ const WRONG_WAY_TRACK_WIDTH := 1.35    # allow a little run-off before warning
 var two_player := false
 var selected_laps := DEFAULT_LAPS
 var race_laps := DEFAULT_LAPS
-var car_color_index := 0
+# The model selection is global; paint colours are assigned per vehicle.
+var selected_model := 0
+var p1_color_index := 0
 var p2_color_index := 5
+# Active AI slot lineup. When a mode change alters it, AI colours are assigned
+# afresh from AI_COLOR_ORDER; restarts keep the lineup and preserve the colours.
+var _ai_color_lineup := ""
 
 var racers: Array[Dictionary] = []
 var racer_by_body := {}
@@ -92,6 +94,7 @@ var wrong_way_p2: Label
 var minimap: Control
 var menu_root: Control
 var color_root: Control
+var vehicle_root: Control
 var settings_root: Control
 var pause_root: Control
 var pause_resume_btn: Button
@@ -111,6 +114,11 @@ var color_buttons_p2: Array[Button] = []
 var p1_selected_label: Label
 var p2_selected_label: Label
 var p2_color_section: Control
+var vehicle_buttons_p1: Array[Button] = []
+var vehicle_buttons_p2: Array[Button] = []
+var p1_vehicle_label: Label
+var p2_vehicle_label: Label
+var p2_vehicle_section: Control
 var graphics_preset_value: Label
 var master_value_label: Label
 var engine_value_label: Label
@@ -524,13 +532,15 @@ func _build_cars() -> void:
 		car.sound_enabled = slot == P1_SLOT
 		car.controls_locked = true
 		car.ai_target = track[2]
-		car.body_tint = RACER_COLORS[slot % RACER_COLORS.size()]
+		car.set_model(selected_model)
+		car.body_tint = CAR_COLORS[p1_color_index]
 		car.transform = xf
 		add_child(car)
 
 		var racer := {
 			"car": car,
 			"slot": slot,
+			"color_index": -1,
 			"name": "AI",
 			"is_player": false,
 			"player_index": 0,
@@ -555,6 +565,79 @@ func _build_cars() -> void:
 		racer_by_body[car] = racer
 
 
+# Every car in the field uses the global selected model; each racer keeps its
+# own colour index so paint stays individual.
+func _apply_racer_color(r: Dictionary) -> void:
+	r["car"].set_body_tint(CAR_COLORS[int(r["color_index"])])
+
+
+func _apply_racer_appearance(r: Dictionary) -> void:
+	r["car"].set_model(selected_model)
+	_apply_racer_color(r)
+
+
+func _first_unused_color(used: Dictionary, order: Array = []) -> int:
+	for c in order:
+		var idx := int(c)
+		if idx >= 0 and idx < CAR_COLORS.size() and not used.has(idx):
+			return idx
+	for i in CAR_COLORS.size():
+		if not used.has(i):
+			return i
+	return 0
+
+
+# Resolves all vehicle colours without duplicates: P1 and P2 keep their chosen
+# colours, AI cars keep their existing distinct colour if it is still free,
+# and any conflicting/reassigned vehicle takes the first unused colour.
+# preferred_player is the player who just picked a colour (0 = none).
+func _assign_field_colors(preferred_player: int = 0) -> void:
+	# Keep the two players' stored choices distinct. If both request the same
+	# colour, the player who just chose keeps it; otherwise P2 is reassigned.
+	if p1_color_index == p2_color_index:
+		var used := {}
+		used[p1_color_index] = true
+		for r in racers:
+			var idx := int(r.get("color_index", -1))
+			if idx >= 0 and idx < CAR_COLORS.size():
+				used[idx] = true
+		var replacement := _first_unused_color(used)
+		if preferred_player == 2:
+			p1_color_index = replacement
+		else:
+			p2_color_index = replacement
+
+	var player_slots := {P1_SLOT: true}
+	if two_player:
+		player_slots[P2_SLOT] = true
+	var used := {}
+	for r in racers:
+		var slot := int(r["slot"])
+		if slot == P1_SLOT:
+			r["color_index"] = p1_color_index
+			used[p1_color_index] = true
+		elif two_player and slot == P2_SLOT:
+			r["color_index"] = p2_color_index
+			used[p2_color_index] = true
+
+	# Preserve valid AI assignments first, then relocate only conflicts using
+	# colours no other vehicle is using.
+	var need_ai: Array = []
+	for r in racers:
+		if player_slots.has(int(r["slot"])):
+			continue
+		var existing := int(r.get("color_index", -1))
+		if existing >= 0 and existing < CAR_COLORS.size() and not used.has(existing):
+			r["color_index"] = existing
+			used[existing] = true
+		else:
+			need_ai.append(r)
+	for r in need_ai:
+		var replacement := _first_unused_color(used, AI_COLOR_ORDER)
+		r["color_index"] = replacement
+		used[replacement] = true
+
+
 func _configure_field() -> void:
 	player_racer = {}
 	player2_racer = {}
@@ -576,7 +659,6 @@ func _configure_field() -> void:
 				car.action_prefix = "p1_" if is_p1 else "p2_"
 			else:
 				car.action_prefix = ""
-			car.set_body_tint(CAR_COLORS[car_color_index] if is_p1 else CAR_COLORS[p2_color_index])
 			if is_p1:
 				player_racer = r
 			else:
@@ -589,10 +671,25 @@ func _configure_field() -> void:
 			r["lane"] = [-2.2, 2.2, 0.0, -1.2, 1.2][ai_index % 5]
 			car.ai_mode = true
 			car.action_prefix = ""
-			car.set_body_tint(RACER_COLORS[ai_index % RACER_COLORS.size()])
 			ai_index += 1
+	var ai_slots := PackedStringArray()
+	for r in racers:
+		var slot := int(r["slot"])
+		if slot != P1_SLOT and not (two_player and slot == P2_SLOT):
+			ai_slots.append(str(slot))
+	var lineup := ",".join(ai_slots)
+	if lineup != _ai_color_lineup:
+		_ai_color_lineup = lineup
+		for r in racers:
+			var slot := int(r["slot"])
+			if slot != P1_SLOT and not (two_player and slot == P2_SLOT):
+				r["color_index"] = -1
+	_assign_field_colors()
+	for r in racers:
+		_apply_racer_appearance(r)
 	_update_menu_text()
 	_refresh_color_buttons()
+	_refresh_vehicle_buttons()
 
 
 # ---------------------------------------------------------------
@@ -959,6 +1056,7 @@ func _build_ui() -> void:
 
 	_build_menu(layer)
 	_build_color_screen(layer)
+	_build_vehicle_screen(layer)
 	_build_settings_screen(layer)
 	_build_results(layer)
 	_build_victory(layer)
@@ -1125,6 +1223,10 @@ func _build_menu(layer: CanvasLayer) -> void:
 	players_btn = _make_small_button("1 PLAYER", _toggle_players, Vector2(190, 44))
 	box.add_child(_make_row("PLAYERS", players_btn))
 
+	# Vehicle model
+	var vehicle_btn := _make_small_button("SELECT CAR", _show_vehicle_select, Vector2(190, 44))
+	box.add_child(_make_row("VEHICLE", vehicle_btn))
+
 	# Car color
 	var color_btn := _make_small_button("CAR COLOR", _show_color_select, Vector2(190, 44))
 	box.add_child(_make_row("CAR", color_btn))
@@ -1239,6 +1341,90 @@ func _make_color_button(player: int, index: int) -> Button:
 	b.add_theme_stylebox_override("focus", _swatch_style(CAR_COLORS[index], false))
 	b.pressed.connect(_select_color.bind(player, index))
 	return b
+
+
+func _build_vehicle_screen(layer: CanvasLayer) -> void:
+	vehicle_root = Control.new()
+	vehicle_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	vehicle_root.visible = false
+	layer.add_child(vehicle_root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.02, 0.04, 0.06, 0.9)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	vehicle_root.add_child(dim)
+
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	vehicle_root.add_child(center)
+
+	var box := VBoxContainer.new()
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 14)
+	center.add_child(box)
+
+	var title := Label.new()
+	title.text = "SELECT VEHICLE"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 48)
+	title.add_theme_color_override("font_color", Color(1.0, 0.68, 0.2))
+	title.add_theme_color_override("font_outline_color", Color(0, 0, 0))
+	title.add_theme_constant_override("outline_size", 10)
+	box.add_child(title)
+
+	var p1_label := Label.new()
+	p1_label.text = "PLAYER 1"
+	p1_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	p1_label.add_theme_font_size_override("font_size", 22)
+	p1_label.add_theme_color_override("font_color", Color(0.8, 0.87, 0.93))
+	box.add_child(p1_label)
+	box.add_child(_make_vehicle_options(1))
+	p1_vehicle_label = _make_vehicle_selected_label()
+	box.add_child(p1_vehicle_label)
+
+	p2_vehicle_section = VBoxContainer.new()
+	p2_vehicle_section.add_theme_constant_override("separation", 8)
+	p2_vehicle_section.visible = false
+	box.add_child(p2_vehicle_section)
+
+	var p2_label := Label.new()
+	p2_label.text = "PLAYER 2"
+	p2_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	p2_label.add_theme_font_size_override("font_size", 22)
+	p2_label.add_theme_color_override("font_color", Color(0.8, 0.87, 0.93))
+	p2_vehicle_section.add_child(p2_label)
+	p2_vehicle_section.add_child(_make_vehicle_options(2))
+	p2_vehicle_label = _make_vehicle_selected_label()
+	p2_vehicle_section.add_child(p2_vehicle_label)
+
+	var back := _make_button("BACK", _hide_vehicle_select)
+	back.custom_minimum_size = Vector2(240, 52)
+	back.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	box.add_child(back)
+
+
+func _make_vehicle_options(player: int) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 12)
+	for i in CAR_MODEL_NAMES.size():
+		var b := _make_button(CAR_MODEL_NAMES[i], _select_vehicle.bind(player, i))
+		b.custom_minimum_size = Vector2(270, 56)
+		b.add_theme_font_size_override("font_size", 21)
+		row.add_child(b)
+		if player == 1:
+			vehicle_buttons_p1.append(b)
+		else:
+			vehicle_buttons_p2.append(b)
+	return row
+
+
+func _make_vehicle_selected_label() -> Label:
+	var label := Label.new()
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.add_theme_font_size_override("font_size", 19)
+	label.add_theme_color_override("font_color", Color(1.0, 0.83, 0.25))
+	return label
 
 
 func _build_results(layer: CanvasLayer) -> void:
@@ -1827,12 +2013,25 @@ func _toggle_players() -> void:
 
 func _show_color_select() -> void:
 	menu_root.visible = false
+	vehicle_root.visible = false
 	color_root.visible = true
 	_refresh_color_buttons()
 
 
 func _hide_color_select() -> void:
 	color_root.visible = false
+	menu_root.visible = true
+
+
+func _show_vehicle_select() -> void:
+	menu_root.visible = false
+	color_root.visible = false
+	vehicle_root.visible = true
+	_refresh_vehicle_buttons()
+
+
+func _hide_vehicle_select() -> void:
+	vehicle_root.visible = false
 	menu_root.visible = true
 
 
@@ -1977,14 +2176,15 @@ func _restart_race() -> void:
 
 
 func _select_color(player: int, index: int) -> void:
-	if player == 1:
-		car_color_index = index
-		if not player_racer.is_empty():
-			player_racer["car"].set_body_tint(CAR_COLORS[index])
+	var chosen := clampi(index, 0, CAR_COLORS.size() - 1)
+	if player == 2:
+		p2_color_index = chosen
+		_assign_field_colors(2)
 	else:
-		p2_color_index = index
-		if not player2_racer.is_empty():
-			player2_racer["car"].set_body_tint(CAR_COLORS[index])
+		p1_color_index = chosen
+		_assign_field_colors(1)
+	for r in racers:
+		_apply_racer_color(r)
 	_refresh_color_buttons()
 
 
@@ -1992,10 +2192,10 @@ func _refresh_color_buttons() -> void:
 	if p1_selected_label == null:
 		return
 	for i in color_buttons_p1.size():
-		var selected := i == car_color_index
+		var selected := i == p1_color_index
 		color_buttons_p1[i].add_theme_stylebox_override("normal", _swatch_style(CAR_COLORS[i], selected))
 		color_buttons_p1[i].add_theme_stylebox_override("focus", _swatch_style(CAR_COLORS[i], selected))
-	p1_selected_label.text = "Selected: %s" % COLOR_NAMES[car_color_index]
+	p1_selected_label.text = "Selected: %s" % COLOR_NAMES[p1_color_index]
 	for i in color_buttons_p2.size():
 		var selected := i == p2_color_index
 		color_buttons_p2[i].add_theme_stylebox_override("normal", _swatch_style(CAR_COLORS[i], selected))
@@ -2003,6 +2203,26 @@ func _refresh_color_buttons() -> void:
 	p2_selected_label.text = "Selected: %s" % COLOR_NAMES[p2_color_index]
 	if p2_color_section != null:
 		p2_color_section.visible = two_player
+
+
+func _select_vehicle(_player: int, index: int) -> void:
+	selected_model = clampi(index, 0, CAR_MODEL_NAMES.size() - 1)
+	for r in racers:
+		_apply_racer_appearance(r)
+	_refresh_vehicle_buttons()
+
+
+func _refresh_vehicle_buttons() -> void:
+	if p1_vehicle_label == null:
+		return
+	for i in vehicle_buttons_p1.size():
+		vehicle_buttons_p1[i].text = ("* " if i == selected_model else "   ") + CAR_MODEL_NAMES[i]
+	p1_vehicle_label.text = "Selected: %s" % CAR_MODEL_NAMES[selected_model]
+	for i in vehicle_buttons_p2.size():
+		vehicle_buttons_p2[i].text = ("* " if i == selected_model else "   ") + CAR_MODEL_NAMES[i]
+	p2_vehicle_label.text = "Selected: %s" % CAR_MODEL_NAMES[selected_model]
+	if p2_vehicle_section != null:
+		p2_vehicle_section.visible = two_player
 
 
 func _update_menu_text() -> void:
@@ -2044,6 +2264,8 @@ func _show_menu() -> void:
 	_reset_race()
 	menu_root.visible = true
 	color_root.visible = false
+	if vehicle_root != null:
+		vehicle_root.visible = false
 	if settings_root != null:
 		settings_root.visible = false
 	if pause_root != null:
@@ -2077,6 +2299,8 @@ func _start_race() -> void:
 	go_timer = 0.0
 	menu_root.visible = false
 	color_root.visible = false
+	if vehicle_root != null:
+		vehicle_root.visible = false
 	if settings_root != null:
 		settings_root.visible = false
 	if pause_root != null:
@@ -2188,7 +2412,7 @@ func _draw_minimap() -> void:
 		var p: Vector2 = off + Vector2(car.global_position.x - map_min.x,
 				car.global_position.z - map_min.y) * s
 		if r["is_player"]:
-			var col: Color = CAR_COLORS[car_color_index] if int(r["player_index"]) == 1 else CAR_COLORS[p2_color_index]
+			var col: Color = CAR_COLORS[int(r["color_index"])]
 			minimap.draw_circle(p, 5.0, col)
 			minimap.draw_circle(p, 7.5, Color.WHITE, false, 1.6, true)
 			var tag := "P1" if int(r["player_index"]) == 1 else "P2"
